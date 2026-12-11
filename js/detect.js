@@ -7,7 +7,7 @@
 (function (root) {
   const DEFAULTS = {
     minAreaRatio: 0.12,
-    minScore: 0.42,      // điểm tối thiểu để coi là đã thấy giấy
+    minScore: 0.4,       // điểm tối thiểu để coi là đã thấy giấy
     edgeThreshold: 14,   // độ mạnh tối thiểu của biên (đã chuẩn hóa)
     samplesPerSide: 36,
     colorThreshold: 16, // chênh lệch màu tối thiểu giữa hai bên mép
