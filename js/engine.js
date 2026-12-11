@@ -61,5 +61,14 @@ export const engine = {
       maxSide: P.previewMaxSide, idCard: CONFIG.idCard, trim: P.edgeTrim, binding: P.removeBinding, borderBand: P.borderClean,
     });
   },
+  // ảnh đã nắn thẳng cỡ nhỏ, dùng cho hiệu ứng ngay sau khi chụp
+  async quick(blob, quad, filter) {
+    const r = await call('previews', {
+      part: { blob, quad, rotation: 0, full: isFull(quad) },
+      kind: 'page', filters: [filter], maxSide: P.quickMaxSide, idCard: CONFIG.idCard,
+      trim: P.edgeTrim, binding: P.removeBinding, borderBand: P.borderClean,
+    });
+    return r[filter];
+  },
   scale(blob, maxSide, quality) { return call('scale', { blob, maxSide, quality }); },
 };

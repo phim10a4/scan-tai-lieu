@@ -2,7 +2,7 @@
 // Mọi thông số chỉnh được của app nằm ở đây.
 export const CONFIG = {
   appName: 'Quét PDF',
-  version: '1.4.1',
+  version: '1.5.0',
 
   camera: {
     idealWidth: 3840,          // xin độ phân giải cao nhất có thể
@@ -12,6 +12,7 @@ export const CONFIG = {
     smoothing: 0.45,           // làm mượt khung xanh (0 = đứng yên, 1 = không mượt)
     fullResPhoto: true,        // chụp ảnh độ phân giải đầy đủ (ImageCapture) thay vì lấy khung hình video
     photoTimeoutMs: 4000,      // quá thời gian này thì lấy khung hình video
+    captureAnimMs: 900,        // hiệu ứng ảnh vừa chụp dựng thẳng rồi bay vào xấp trang
   },
 
   autoCapture: {
@@ -29,6 +30,7 @@ export const CONFIG = {
     originalMaxSide: 4000,     // ảnh gốc lưu lại để chỉnh sau
     outputMaxSide: 3000,       // ảnh sau khi nắn thẳng (~ A4 ở 250 dpi)
     thumbMaxSide: 360,
+    quickMaxSide: 520,         // ảnh nắn nhanh cho hiệu ứng lúc chụp
     previewMaxSide: 560,       // ảnh xem trước của bộ lọc (cũng hiện tạm khi vừa đổi bộ lọc)
     jpegQuality: 0.9,
     edgeTrim: 0.008,
@@ -45,10 +47,12 @@ export const CONFIG = {
   },
 
   filters: [
-    { id: 'original', label: 'Gốc' },
-    { id: 'doc', label: 'Tài liệu' },
+    { id: 'original', label: 'Gốc', inSettings: true },
+    { id: 'noshadow', label: 'Không bóng' },
+    { id: 'enhance', label: 'Tăng cường', inSettings: true },
+    { id: 'doc', label: 'Thần kỳ', inSettings: true },
     { id: 'gray', label: 'Xám' },
-    { id: 'bw', label: 'Đen trắng' },
+    { id: 'bw', label: 'Đen trắng', short: 'Đ.trắng', inSettings: true },
   ],
 
   // Kích thước giấy theo point (1/72 inch)

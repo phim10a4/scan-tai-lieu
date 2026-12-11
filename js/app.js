@@ -352,11 +352,27 @@ window.addEventListener('popstate', (e) => show(e.state || { name: 'home', param
 // =============== MÀN 1: TRANG CHÍNH ===============
 const view = { query: '', cat: 'all' };
 
-async function homeScreen(el) {
+// dung lượng của 1 tài liệu trên máy
+function docBytes(doc, pages) {
+  let n = 0;
+  for (const p of pages) {
+    for (const part of p.parts || []) n += part.blob ? part.blob.size : 0;
+    n += (p.out ? p.out.size : 0) + (p.thumb ? p.thumb.size : 0);
+  }
+  for (const o of Object.values(doc.out || {})) n += o.size || 0;
+  return n;
+}
+
+async function homeScreen(el, params) {
   el.innerHTML = `
     <header class="appbar">
       <div class="brand"><span class="brand-mark">${icon('doc', 20)}</span><span>Quét<b>PDF</b></span></div>
       <button class="icon-btn" data-act="settings" aria-label="Cài đặt" title="Cài đặt">${icon('settings')}</button>
+    </header>
+    <header class="selbar" hidden>
+      <button class="icon-btn" data-act="selClose" aria-label="Thôi chọn" title="Thôi chọn">${icon('close')}</button>
+      <h2 class="sel-count" aria-live="polite"></h2>
+      <button class="text-btn accent" data-act="selAll">Chọn tất cả</button>
     </header>
     <div class="home-tools">
       <label class="search">${icon('search', 20)}<input type="search" placeholder="Tìm tài liệu" value="${esc(view.query)}" aria-label="Tìm tài liệu"></label>
@@ -365,45 +381,110 @@ async function homeScreen(el) {
       </div>
     </div>
     <main class="doc-list" aria-live="polite"></main>
-    <footer class="bottom-bar">
+    <footer class="bottom-bar main-foot">
       <button class="btn secondary" data-act="import">Từ thư viện</button>
       <button class="btn primary grow" data-act="scan">Quét tài liệu</button>
+    </footer>
+    <footer class="bottom-bar sel-foot" hidden>
+      <button class="btn secondary" data-act="selShare">Gửi PDF</button>
+      <button class="btn danger grow" data-act="selDelete"></button>
     </footer>`;
 
   const list = $('.doc-list', el);
   let docs = await db.allDocs();
+  let sel = null;            // Set id đang chọn; null = không ở chế độ chọn
+  let bySize = false;        // xếp tài liệu nặng nhất lên đầu
+  let sizes = new Map();
+  const hiddenIds = new Set(); // đã xóa, đang chờ hoàn tác
+
+  async function loadSizes() {
+    sizes = new Map();
+    for (const d of docs) sizes.set(d.id, docBytes(d, await db.pagesOf(d)));
+  }
+
+  function shownDocs() {
+    const q = view.query.trim().toLowerCase();
+    let arr = docs.filter((d) => !hiddenIds.has(d.id) && (view.cat === 'all' || d.category === view.cat) && (!q || d.name.toLowerCase().includes(q)));
+    if (bySize) arr = [...arr].sort((a, b) => (sizes.get(b.id) || 0) - (sizes.get(a.id) || 0));
+    return arr;
+  }
+
+  function updateSelUI() {
+    const on = !!sel;
+    el.classList.toggle('selecting', on);
+    $('.appbar', el).hidden = on;
+    $('.selbar', el).hidden = !on;
+    $('.main-foot', el).hidden = on;
+    $('.sel-foot', el).hidden = !on;
+    if (!on) return;
+    const n = sel.size;
+    $('.sel-count', el).textContent = n ? `Đã chọn ${n}` : 'Chọn tài liệu';
+    const all = shownDocs();
+    $('[data-act="selAll"]', el).textContent = all.length && all.every((d) => sel.has(d.id)) ? 'Bỏ chọn tất cả' : 'Chọn tất cả';
+    const del = $('[data-act="selDelete"]', el);
+    del.textContent = n ? `Xóa ${n} tài liệu` : 'Xóa';
+    del.disabled = !n;
+    $('[data-act="selShare"]', el).disabled = !n;
+    $$('.doc-row', list).forEach((r) => {
+      const on2 = sel.has(r.dataset.id);
+      r.classList.toggle('sel', on2);
+      r.querySelector('.tick').classList.toggle('on', on2);
+      r.setAttribute('aria-selected', on2);
+    });
+  }
+
+  function enterSelect(firstId) {
+    sel = new Set(firstId ? [firstId] : []);
+    vibrate(15);
+    renderList();
+  }
+  function exitSelect() { sel = null; bySize = false; renderList(); }
 
   async function renderList() {
-    const q = view.query.trim().toLowerCase();
-    const shown = docs.filter((d) => (view.cat === 'all' || d.category === view.cat) && (!q || d.name.toLowerCase().includes(q)));
-    if (!docs.length) {
+    const shown = shownDocs();
+    const visible = docs.filter((d) => !hiddenIds.has(d.id));
+    if (!visible.length) {
+      sel = null;
       list.innerHTML = `<div class="empty">
         <div class="empty-art">${emptyArt()}</div>
         <h2>Chưa có tài liệu nào</h2>
         <p>Bấm <b>Quét tài liệu</b> để chụp trang đầu tiên. Ảnh được tự cắt, nắn thẳng và làm trắng nền.</p>
       </div>`;
+      updateSelUI();
       return;
     }
     if (!shown.length) {
       list.innerHTML = `<div class="empty small"><h2>Không tìm thấy</h2><p>Thử từ khóa hoặc nhóm khác.</p></div>`;
+      updateSelUI();
       return;
     }
-    list.innerHTML = `<div class="list-head">${shown.length} tài liệu</div>` + shown.map((d) => `
+    const meta = (d) => bySize
+      ? `${d.pageIds.length} trang · ${fmtSize(sizes.get(d.id) || 0)}`
+      : `${d.pageIds.length} trang${d.pdfSize ? ` · ${fmtSize(d.pdfSize)}` : ''} · ${fmtDate(d.updatedAt)}`;
+    list.innerHTML = `<div class="list-head"><span>${shown.length} tài liệu${bySize ? ' · nặng nhất ở trên' : ''}</span>${sel ? '' : '<button class="text-btn small" data-act="selStart">Chọn</button>'}</div>` + shown.map((d) => `
       <div class="doc-row" data-id="${d.id}">
+        <span class="tick" aria-hidden="true">${icon('check', 16)}</span>
         <button class="doc-open" data-act="open">
           <span class="doc-thumb"><img alt="" data-thumb="${d.pageIds[0] || ''}"></span>
           <span class="doc-text">
             <span class="doc-name">${esc(d.name)}</span>
-            <span class="doc-meta">${d.pageIds.length} trang${d.pdfSize ? ` · ${fmtSize(d.pdfSize)}` : ''} · ${fmtDate(d.updatedAt)}</span>
+            <span class="doc-meta">${meta(d)}</span>
             ${d.category ? `<span class="tag">${esc(d.category)}</span>` : ''}
           </span>
         </button>
-        <button class="icon-btn" data-act="more" aria-label="Thêm thao tác" title="Thêm thao tác">${icon('more')}</button>
+        <button class="icon-btn row-more" data-act="more" aria-label="Thêm thao tác" title="Thêm thao tác">${icon('more')}</button>
       </div>`).join('');
+    updateSelUI();
     for (const img of $$('img[data-thumb]', list)) {
       const p = img.dataset.thumb && await db.getPage(img.dataset.thumb);
       if (p && p.thumb) img.src = objURL(p.thumb);
     }
+  }
+
+  if (params && params.select) {
+    sel = new Set();
+    bySize = !!params.bySize;
+    if (bySize) await loadSizes();
   }
   await renderList();
 
@@ -414,15 +495,80 @@ async function homeScreen(el) {
     renderList();
   }));
 
+  // giữ tay lên 1 tài liệu để vào chế độ chọn
+  let lpTimer = 0, lpStart = null, lpFired = false;
+  el.addEventListener('pointerdown', (e) => {
+    lpFired = false;
+    const row = e.target.closest('.doc-row');
+    if (!row || sel || e.target.closest('.row-more')) return;
+    lpStart = [e.clientX, e.clientY];
+    lpTimer = setTimeout(() => { lpFired = true; enterSelect(row.dataset.id); }, 480);
+  });
+  const lpCancel = (e) => {
+    if (!lpTimer) return;
+    if (e.type === 'pointermove' && lpStart && Math.hypot(e.clientX - lpStart[0], e.clientY - lpStart[1]) < 10) return;
+    clearTimeout(lpTimer); lpTimer = 0;
+  };
+  ['pointerup', 'pointercancel', 'pointermove'].forEach((t) => list.addEventListener(t, lpCancel));
+  list.addEventListener('contextmenu', (e) => { if (e.target.closest('.doc-row')) e.preventDefault(); });
+
+  async function deleteSelected() {
+    const ids = [...sel];
+    if (!ids.length) return;
+    const ok = await confirmBox({ title: `Xóa ${ids.length} tài liệu?`, message: 'Các tài liệu đã chọn sẽ bị xóa khỏi máy.', ok: 'Xóa', danger: true });
+    if (!ok) return;
+    ids.forEach((id) => hiddenIds.add(id));
+    sel = null; bySize = false;
+    renderList();
+    toast(`Đã xóa ${ids.length} tài liệu`, {
+      action: 'Hoàn tác',
+      onAction() { ids.forEach((id) => hiddenIds.delete(id)); if (current && current.name === 'home') renderList(); },
+      async onClose() {
+        for (const id of ids) if (hiddenIds.has(id)) { await db.deleteDoc(id); hiddenIds.delete(id); }
+        docs = await db.allDocs();
+      },
+    });
+  }
+
+  async function shareSelected() {
+    const chosen = docs.filter((d) => sel.has(d.id));
+    const files = [];
+    let size = 0;
+    for (let i = 0; i < chosen.length; i++) {
+      const { out } = await getOutputWithBusy(chosen[i], 'pdf');
+      files.push(...out.files); size += out.size;
+    }
+    docs = await db.allDocs();
+    const out = { files, size };
+    const ok = await confirmBox({ title: `${files.length} file PDF đã sẵn sàng`, message: fmtSize(size), ok: canShareFmt.pdf ? 'Gửi' : 'Tải về' });
+    if (ok) await shareOutput(out, 'pdf', files.length === 1 ? chosen[0].name : `${files.length} tài liệu`);
+  }
+
   el.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.dataset.act;
     const row = btn.closest('.doc-row');
     const doc = row && docs.find((d) => d.id === row.dataset.id);
+    if (sel) {
+      if (act === 'open' && doc) {
+        if (lpFired) { lpFired = false; return; }
+        if (sel.has(doc.id)) sel.delete(doc.id); else sel.add(doc.id);
+        updateSelUI();
+      } else if (act === 'selClose') exitSelect();
+      else if (act === 'selAll') {
+        const all = shownDocs();
+        if (all.every((d) => sel.has(d.id))) sel.clear(); else all.forEach((d) => sel.add(d.id));
+        updateSelUI();
+      } else if (act === 'selDelete') deleteSelected();
+      else if (act === 'selShare') shareSelected();
+      return;
+    }
+    if (lpFired) { lpFired = false; return; }
     if (act === 'scan') startScan();
     else if (act === 'import') importIntoNewDoc();
     else if (act === 'settings') openSettings();
+    else if (act === 'selStart') enterSelect();
     else if (act === 'open' && doc) go('export', { docId: doc.id });
     else if (act === 'more' && doc) {
       const choice = await sheet({
@@ -433,6 +579,7 @@ async function homeScreen(el) {
           { label: 'Tải PDF về máy', value: 'download:pdf' },
           { label: 'Tải ảnh về máy', value: 'download:jpg' },
           { label: 'Đổi tên', value: 'rename' },
+          { label: 'Chọn nhiều', value: 'select' },
           { label: 'Xóa', value: 'delete', danger: true },
         ],
       });
@@ -454,12 +601,27 @@ async function homeScreen(el) {
       } else if (action === 'rename') {
         const name = await promptBox({ title: 'Đổi tên tài liệu', value: doc.name });
         if (name) { doc.name = name; await touchDoc(doc); docs = await db.allDocs(); renderList(); }
+      } else if (action === 'select') {
+        enterSelect(doc.id);
       } else if (action === 'delete') {
         if (await deleteDocFlow(doc)) { docs = await db.allDocs(); renderList(); }
       }
     }
   });
+
+  // mở từ Cài đặt › Xóa bớt tài liệu
+  homeApi = {
+    async selectBySize() {
+      docs = await db.allDocs();
+      await loadSizes();
+      bySize = true; sel = new Set();
+      renderList();
+    },
+    async reload() { docs = await db.allDocs(); if (bySize) await loadSizes(); renderList(); },
+  };
+  return { cleanup() { homeApi = null; clearTimeout(lpTimer); } };
 }
+let homeApi = null;
 
 function emptyArt() {
   return `<svg width="148" height="120" viewBox="0 0 148 120" fill="none" aria-hidden="true">
@@ -474,14 +636,46 @@ function emptyArt() {
 }
 
 // =============== CÀI ĐẶT ===============
+async function storageStats() {
+  const docs = await db.allDocsRaw();
+  const r = { orig: 0, done: 0, cache: 0, app: 0, docs: 0, pages: 0 };
+  for (const d of docs) {
+    if (d.draft) continue;
+    r.docs++;
+    for (const o of Object.values(d.out || {})) r.cache += o.size || 0;
+    for (const p of await db.pagesOf(d)) {
+      r.pages++;
+      for (const part of p.parts || []) r.orig += part.blob ? part.blob.size : 0;
+      r.done += (p.out ? p.out.size : 0) + (p.thumb ? p.thumb.size : 0);
+    }
+  }
+  const data = r.orig + r.done + r.cache;
+  let usage = data;
+  try { if (navigator.storage && navigator.storage.estimate) usage = (await navigator.storage.estimate()).usage || data; } catch { /* bỏ qua */ }
+  r.app = Math.max(0, usage - data);
+  r.total = data + r.app;
+  return r;
+}
+
+// xóa file PDF/ảnh đã tạo sẵn (tạo lại được bất cứ lúc nào)
+async function clearOutputCache() {
+  let freed = 0;
+  for (const d of await db.allDocsRaw()) {
+    if (!d.out) continue;
+    for (const o of Object.values(d.out)) freed += o.size || 0;
+    delete d.out;
+    await db.putDoc(d);
+  }
+  return freed;
+}
+
 let installPrompt = null;
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; });
 
 async function openSettings() {
-  const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : null;
   const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-  const seg = (key, opts) => `<div class="seg" data-key="${key}">${opts.map((o) => `<button class="${settings[key] === o.id ? 'on' : ''}" data-v="${o.id}">${esc(o.label)}</button>`).join('')}</div>`;
+  const seg = (key, opts) => `<div class="seg" data-key="${key}">${opts.map((o) => `<button class="${settings[key] === o.id ? 'on' : ''}" data-v="${o.id}">${esc(o.short || o.label)}</button>`).join('')}</div>`;
 
   hideToast();
   const wrap = document.createElement('div');
@@ -491,7 +685,7 @@ async function openSettings() {
       <div class="grabber"></div>
       <div class="sheet-head"><h3>Cài đặt</h3><button class="icon-btn" data-close aria-label="Đóng">${icon('close')}</button></div>
       <div class="set-group">
-        <div class="set-label">Bộ lọc mặc định</div>${seg('filter', CONFIG.filters)}
+        <div class="set-label">Bộ lọc mặc định</div>${seg('filter', CONFIG.filters.filter((f) => f.inSettings || f.id === settings.filter))}
       </div>
       <div class="set-group">
         <div class="set-label">Khổ giấy mặc định</div>${seg('pageSize', CONFIG.pageSizes)}
@@ -507,8 +701,12 @@ async function openSettings() {
         <span><b>Cài lên màn hình chính</b><small>${installPrompt ? 'Mở nhanh như một app, dùng được khi không có mạng' : isIOS ? 'Trong Safari, bấm nút Chia sẻ rồi chọn "Thêm vào MH chính"' : 'Mở menu trình duyệt rồi chọn "Cài đặt ứng dụng" hoặc "Thêm vào màn hình chính"'}</small></span>
         ${installPrompt ? '<button class="btn secondary sm" data-install>Cài đặt</button>' : ''}
       </div>` : ''}
+      <div class="set-group">
+        <div class="set-label">Bộ nhớ trên máy</div>
+        <div class="store"><div class="store-wait">Đang tính dung lượng…</div></div>
+      </div>
       <div class="set-foot">
-        ${est ? `Đã dùng ${fmtSize(est.usage)} bộ nhớ trên máy · ` : ''}Phiên bản ${CONFIG.version}<br>
+        Phiên bản ${CONFIG.version}<br>
         Tài liệu chỉ lưu trên máy này, không gửi lên mạng.
       </div>
     </div>`;
@@ -524,6 +722,42 @@ async function openSettings() {
     saveSettings();
   }));
   wrap.querySelector('[data-key="auto"]').onchange = (e) => { settings.auto = e.target.checked; saveSettings(); };
+
+  // ----- bộ nhớ -----
+  const box = wrap.querySelector('.store');
+  async function fillStorage() {
+    const r = await storageStats();
+    const parts = [
+      { k: 'orig', c: '#2357E0', label: 'Ảnh gốc', note: 'Giữ lại để cắt góc, đổi bộ lọc sau này' },
+      { k: 'done', c: '#6F9BFF', label: 'Trang đã xử lý', note: '' },
+      { k: 'cache', c: '#F79009', label: 'File PDF, ảnh đã tạo sẵn', note: 'Xóa được, tự tạo lại khi gửi' },
+      { k: 'app', c: '#98A2B3', label: 'Phần mềm', note: 'Để app chạy được khi không có mạng' },
+    ];
+    const pct = (v) => (r.total ? Math.max(v ? 1 : 0, (v / r.total) * 100) : 0).toFixed(2);
+    box.innerHTML = `
+      <div class="store-tot"><b>${fmtSize(r.total)}</b><span>${r.docs} tài liệu · ${r.pages} trang</span></div>
+      <div class="store-bar" aria-hidden="true">${parts.map((p) => `<i style="width:${pct(r[p.k])}%;background:${p.c}"></i>`).join('')}</div>
+      ${parts.map((p) => `<div class="store-row"><i class="dot" style="background:${p.c}"></i><span>${p.label}${p.note ? `<small>${p.note}</small>` : ''}</span><b>${r[p.k] ? fmtSize(r[p.k]) : '0 KB'}</b></div>`).join('')}
+      <div class="store-acts">
+        <button class="btn secondary" data-store="cache" ${r.cache ? '' : 'disabled'}>${r.cache ? `Dọn file đã tạo sẵn · ${fmtSize(r.cache)}` : 'Không có file tạo sẵn cần dọn'}</button>
+        <button class="btn secondary" data-store="docs" ${r.docs ? '' : 'disabled'}>Xóa bớt tài liệu…</button>
+      </div>`;
+  }
+  fillStorage();
+  box.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-store]');
+    if (!b) return;
+    if (b.dataset.store === 'cache') {
+      b.disabled = true;
+      const freed = await clearOutputCache();
+      toast(`Đã dọn ${fmtSize(freed)}`);
+      fillStorage();
+      if (homeApi) homeApi.reload();
+    } else {
+      close();
+      if (homeApi) homeApi.selectBySize(); else go('home', { select: true, bySize: true });
+    }
+  });
   const ib = wrap.querySelector('[data-install]');
   if (ib) ib.onclick = async () => { installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; close(); };
 }
@@ -610,7 +844,7 @@ async function cameraScreen(el, params, ctx) {
     const side = s.idMode ? (s.idFront ? 'Mặt sau · ' : 'Mặt trước · ') : '';
     if (!engine.isReady) return setHint(`${side}Đang khởi động bộ nhận diện…`, 'wait');
     if (!target) return setHint(`${side}${s.idMode ? 'Đưa thẻ vào khung hình' : 'Đưa tài liệu vào khung hình'}`, '');
-    if (!armed) return setHint(`${side}Đã chụp · ${s.idMode ? 'lật thẻ' : 'đổi trang tiếp theo'}`, 'done');
+    if (!armed) return setHint(s.idMode ? `${side}Đã chụp · lật thẻ` : batch ? `Đã chụp trang ${s.added.length}` : 'Đã chụp', 'done');
     if (auto) return setHint(`${side}Giữ yên máy…`, 'hold');
     if (batch && !s.idMode) return setHint(`Trang ${s.added.length + 1} · bấm nút để chụp`, 'found');
     return setHint(`${side}Đã thấy mép giấy · bấm nút để chụp`, 'found');
@@ -791,6 +1025,63 @@ async function cameraScreen(el, params, ctx) {
     return q.map(([x, y]) => [o + x * f, y]);
   }
 
+  // Ảnh vừa chụp hiện ra đã nắn thẳng giữa màn hình rồi bay vào xấp trang: biết chắc là đã chụp.
+  async function playCaptureAnim(blob, quad, screenQuad) {
+    const vp = $('.viewport', el);
+    let url;
+    try {
+      const out = await Promise.race([
+        engine.quick(blob, quad, s.idMode ? 'original' : settings.filter),
+        new Promise((r) => setTimeout(() => r(null), 1500)),
+      ]);
+      if (!out || !running) return;
+      url = objURL(out);
+    } catch { return; }
+    const img = new Image();
+    img.src = url;
+    try { await img.decode(); } catch { return; }
+    if (!running) return;
+    const W = vp.clientWidth, H = vp.clientHeight;
+    // vị trí khung xanh trên màn hình (video dùng object-fit: cover)
+    const vw = video.videoWidth || W, vh = video.videoHeight || H;
+    const sc = Math.max(W / vw, H / vh), ox = (W - vw * sc) / 2, oy = (H - vh * sc) / 2;
+    const xs = screenQuad.map((p) => ox + p[0] * vw * sc), ys = screenQuad.map((p) => oy + p[1] * vh * sc);
+    const qx = Math.min(...xs), qy = Math.min(...ys), qw = Math.max(...xs) - qx, qh = Math.max(...ys) - qy;
+    // khung giữa màn hình, đúng tỉ lệ trang
+    const ar = img.naturalWidth / img.naturalHeight;
+    let fw = W * 0.62, fh = fw / ar;
+    if (fh > H * 0.66) { fh = H * 0.66; fw = fh * ar; }
+    const fx = (W - fw) / 2, fy = (H - fh) / 2;
+    const fly = document.createElement('div');
+    fly.className = 'cap-fly';
+    Object.assign(fly.style, { left: `${fx}px`, top: `${fy}px`, width: `${fw}px`, height: `${fh}px` });
+    fly.appendChild(img);
+    const dim = document.createElement('div');
+    dim.className = 'cap-dim';
+    vp.append(dim, fly);
+    const from = `translate(${qx + qw / 2 - (fx + fw / 2)}px,${qy + qh / 2 - (fy + fh / 2)}px) scale(${qw / fw},${qh / fh})`;
+    const stack = $('.done-stack', el);
+    let to = 'translate(0,40px) scale(.6)', fade = 0;
+    if (stack && !doneBtn.hidden) {
+      const sr = stack.getBoundingClientRect(), vr = vp.getBoundingClientRect();
+      const tx = sr.left + sr.width / 2 - vr.left - (fx + fw / 2), ty = sr.top + sr.height / 2 - vr.top - (fy + fh / 2);
+      to = `translate(${tx}px,${ty}px) scale(${sr.width / fw})`; fade = 0.9;
+    }
+    const D = CONFIG.camera.captureAnimMs;
+    dim.animate([{ opacity: 0 }, { opacity: 1, offset: 0.25 }, { opacity: 1, offset: 0.7 }, { opacity: 0 }], { duration: D, easing: 'ease-out' });
+    const a = fly.animate([
+      { transform: from, opacity: 0.6 },
+      { transform: 'none', opacity: 1, offset: 0.35 },
+      { transform: 'none', opacity: 1, offset: 0.62 },
+      { transform: to, opacity: fade },
+    ], { duration: D, easing: 'cubic-bezier(.3,.7,.2,1)', fill: 'forwards' });
+    try { await a.finished; } catch { /* bỏ qua */ }
+    fly.remove(); dim.remove();
+    if (stack && !doneBtn.hidden) {
+      stack.classList.remove('pop'); void stack.offsetWidth; stack.classList.add('pop');
+    }
+  }
+
   async function capture(sig) {
     if (capturing || !video.videoWidth) return;
     capturing = true;
@@ -811,10 +1102,12 @@ async function cameraScreen(el, params, ctx) {
       const blob = shot.blob;
       armed = false; captureSig = sig || signature(); lastCaptureAt = performance.now();
       anchor = null; progress = 0; hintBar.style.transform = 'scaleX(0)';
+      const anim = playCaptureAnim(blob, quad, live || quad);
       const res = await addPart({ blob, quad, rotation: 0 });
       if (res.needBack) { toast('Đã chụp mặt trước · lật thẻ để chụp mặt sau'); }
-      if (res.retakeDone) { finishRetake(); return; }
-      if (res.page && !batch) { ctx.guard = null; running = false; await finishSession(); return; }
+      if (res.retakeDone) { await anim; finishRetake(); return; }
+      if (res.page && !batch) { ctx.guard = null; await anim; running = false; await finishSession(); return; }
+      anim.then(updateDone);
       refreshHint();
     } catch (e) {
       console.error(e);

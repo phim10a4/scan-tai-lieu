@@ -262,7 +262,6 @@ img { display: block; }
 .apply-all-row:has(input:checked) { color: #fff; }
 
 .edit-panel { background: var(--dark-2); border-radius: 22px 22px 0 0; padding: 14px 14px calc(8px + var(--sab)); }
-.filters { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
 .ftile { display: flex; flex-direction: column; align-items: center; gap: 7px; }
 .fimg { width: 100%; aspect-ratio: 1 / 1.05; border-radius: 12px; overflow: hidden; background: var(--dark-3); box-shadow: 0 0 0 2px transparent; transition: box-shadow .15s; }
 .fimg img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
@@ -392,3 +391,51 @@ img { display: block; }
 }
 .slide.busy.has-img .slide-refine { display: flex; }
 .spinner.light { border-color: rgba(255, 255, 255, .25); border-top-color: #fff; margin-right: 0; }
+
+/* ===================== 1.5: hiệu ứng chụp ===================== */
+.cap-dim { position: absolute; inset: 0; background: rgba(11, 15, 23, .55); z-index: 3; pointer-events: none; }
+.cap-fly { position: absolute; z-index: 4; background: #fff; border-radius: 3px; overflow: hidden; box-shadow: 0 18px 50px rgba(0, 0, 0, .6); transform-origin: center; pointer-events: none; will-change: transform; }
+.cap-fly img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.done-stack.pop { animation: stack-pop .45s var(--ease); }
+@keyframes stack-pop { 0% { transform: scale(1); } 40% { transform: scale(1.14); box-shadow: 4px -4px 0 rgba(255, 255, 255, .18), 0 0 0 3px #22C55E; } 100% { transform: scale(1); } }
+
+/* 6 bộ lọc: vuốt ngang */
+.filters { display: flex; gap: 10px; overflow-x: auto; scrollbar-width: none; margin: 0 -14px; padding: 2px 14px 2px; scroll-padding: 0 14px; -webkit-overflow-scrolling: touch; }
+.filters::-webkit-scrollbar { display: none; }
+.filters .ftile { flex: 0 0 72px; }
+.flabel { white-space: nowrap; }
+
+/* chọn nhiều tài liệu */
+.selbar { display: flex; align-items: center; gap: 6px; padding: calc(10px + var(--sat)) 10px 10px 6px; background: var(--surface); border-bottom: 1px solid var(--line); }
+.selbar[hidden], .bottom-bar[hidden] { display: none; }
+.selbar h2 { flex: 1; font-size: 18px; font-weight: 700; }
+.list-head { display: flex; align-items: center; justify-content: space-between; min-height: 36px; }
+.list-head .text-btn { color: var(--primary); }
+.tick { display: none; width: 24px; height: 24px; border-radius: 50%; border: 2px solid #C3CAD6; flex: none; place-items: center; margin-left: 14px; color: transparent; transition: background .15s, border-color .15s; }
+.tick .ic { stroke-width: 2.6; }
+.selecting .tick { display: grid; }
+.selecting .row-more { display: none; }
+.selecting .doc-open { padding-left: 10px; }
+.tick.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+.doc-row { transition: background .15s, box-shadow .15s; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.doc-row.sel { background: var(--primary-soft); box-shadow: inset 0 0 0 1.5px #B9CCF8; }
+.btn.danger { background: #D92D20; color: #fff; }
+.btn.danger:active { background: #B42318; }
+.btn:disabled { opacity: .45; pointer-events: none; }
+.sel-foot { background: var(--surface); border-top: 1px solid var(--line); }
+
+/* bộ nhớ */
+.store { background: var(--bg); border-radius: 16px; padding: 14px; }
+.store-wait { font-size: 13.5px; color: var(--ink-3); }
+.store-tot { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
+.store-tot b { font-size: 22px; letter-spacing: -.01em; }
+.store-tot span { font-size: 13px; color: var(--ink-3); }
+.store-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: #E4E7EC; margin-bottom: 10px; }
+.store-bar i { display: block; height: 100%; }
+.store-row { display: flex; align-items: center; gap: 10px; font-size: 14px; padding: 6px 0; }
+.store-row .dot { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.store-row span { flex: 1; }
+.store-row small { display: block; color: var(--ink-3); font-size: 12px; }
+.store-row b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.store-acts { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.store-acts .btn { width: 100%; }
