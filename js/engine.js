@@ -42,7 +42,7 @@ export const engine = {
     return call('detect', { imageData, minAreaRatio: CONFIG.detection.minAreaRatio }, [imageData.data.buffer]);
   },
   async detectBlob(blob) {
-    try { return await call('detectBlob', { blob, minAreaRatio: CONFIG.detection.minAreaRatio }); } catch { return null; }
+    try { return await call('detectBlob', { blob, minAreaRatio: CONFIG.detection.minAreaRatio, refineSide: CONFIG.detection.refineMaxSide }); } catch { return null; }
   },
   // xử lý 1 trang: trả về { blob, thumb, w, h }
   process(page) {
@@ -60,6 +60,10 @@ export const engine = {
       kind: page.kind, filters: CONFIG.filters.map((f) => f.id),
       maxSide: P.previewMaxSide, idCard: CONFIG.idCard, trim: P.edgeTrim, binding: P.removeBinding, borderBand: P.borderClean,
     });
+  },
+  // tinh chỉnh khung (từ khung xanh lúc chụp) trên ảnh lớn
+  async refine(blob, quad) {
+    try { return await call('refine', { blob, quad, refineSide: CONFIG.detection.refineMaxSide }); } catch { return quad; }
   },
   // ảnh đã nắn thẳng cỡ nhỏ, dùng cho hiệu ứng ngay sau khi chụp
   async quick(blob, quad, filter) {

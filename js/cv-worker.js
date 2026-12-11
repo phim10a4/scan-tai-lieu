@@ -93,6 +93,12 @@ function findQuad(rgba, minAreaRatio) {
   return r ? r.quad : null;
 }
 
+// tinh chỉnh khung trên ảnh lớn
+async function refineQuad(blob, quad, side) {
+  const m = await blobToMat(blob, side);
+  try { return self.QuetDetect.refineHiRes(cv, m, quad); } catch (e) { return quad; } finally { m.delete(); }
+}
+
 // ---------- nắn thẳng ----------
 function dist(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
 
@@ -506,10 +512,13 @@ const handlers = {
     const m = cv.matFromImageData(imageData);
     try { return findQuad(m, minAreaRatio); } finally { m.delete(); }
   },
-  async detectBlob({ blob, minAreaRatio }) {
+  async detectBlob({ blob, minAreaRatio, refineSide }) {
     const m = await blobToMat(blob, 640);
-    try { return findQuad(m, minAreaRatio); } finally { m.delete(); }
+    let q;
+    try { q = findQuad(m, minAreaRatio); } finally { m.delete(); }
+    return q && refineSide ? refineQuad(blob, q, refineSide) : q;
   },
+  async refine({ blob, quad, refineSide }) { return refineQuad(blob, quad, refineSide); },
   async process(msg) { return processPage(msg); },
   async previews(msg) { return previews(msg); },
   async scale({ blob, maxSide, quality }) { return scaleBlob(blob, maxSide, quality); },

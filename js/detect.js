@@ -300,5 +300,84 @@
     return { quad: q.map(([x, y]) => [x / W, y / H]), score: best.score };
   }
 
-  root.QuetDetect = { findQuad, orderQuad };
+  // Tinh chỉnh khung trên ảnh độ phân giải cao (sau khi chụp / nhập ảnh).
+  // Chỉ bám vào mép có giấy sáng ở trong, nền tối hơn ở ngoài, nên không bị chữ hay dòng kẻ kéo vào trong.
+  function refineHiRes(cv, rgba, quadN, opts = {}) {
+    const o = { searchRatio: 0.012, maxMoveRatio: 0.015, minEdge: 6, minSupport: 0.4, ...opts };
+    const W = rgba.cols, H = rgba.rows, diag = Math.hypot(W, H);
+    const gray = new cv.Mat();
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
+    const dx = new cv.Mat(), dy = new cv.Mat();
+    cv.Sobel(gray, dx, cv.CV_16S, 1, 0, 3);
+    cv.Sobel(gray, dy, cv.CV_16S, 0, 1, 3);
+    const gx = dx.data16S, gy = dy.data16S;
+    // độ tăng sáng theo hướng vào trong trang (dương = trong sáng hơn ngoài)
+    const g = (x, y, nx, ny) => {
+      const xi = Math.round(x), yi = Math.round(y);
+      if (xi < 1 || yi < 1 || xi >= W - 1 || yi >= H - 1) return 0;
+      const i = yi * W + xi;
+      return (gx[i] * nx + gy[i] * ny) / 4;
+    };
+    const q = quadN.map(([x, y]) => [x * W, y * H]);
+    const R = Math.max(4, Math.round(diag * o.searchRatio));
+    // chiều pháp tuyến hướng vào trong: kiểm tra bằng tâm khung
+    const cx = q.reduce((t, p) => t + p[0], 0) / 4, cy = q.reduce((t, p) => t + p[1], 0) / 4;
+    const lines = [];
+    for (let i = 0; i < 4; i++) {
+      const a = q[i], b = q[(i + 1) % 4];
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      let nx = -(b[1] - a[1]) / L, ny = (b[0] - a[0]) / L;
+      const mx0 = (a[0] + b[0]) / 2, my0 = (a[1] + b[1]) / 2;
+      if ((cx - mx0) * nx + (cy - my0) * ny < 0) { nx = -nx; ny = -ny; }
+      // cạnh nằm sát mép ảnh (giấy bị khung chụp cắt) thì giữ nguyên
+      const nearBorder = [a, b].every((p) => p[0] < 3 || p[1] < 3 || p[0] > W - 4 || p[1] > H - 4);
+      if (nearBorder) { lines.push(null); continue; }
+      let pts = [];
+      const N = 80;
+      for (let k = 0; k < N; k++) {
+        const t = 0.06 + 0.88 * (k / (N - 1));
+        const x = a[0] + (b[0] - a[0]) * t, y = a[1] + (b[1] - a[1]) * t;
+        let best = 0, bd = 0;
+        for (let d = -R; d <= R; d++) {
+          const v = g(x + nx * d, y + ny * d, nx, ny);
+          if (v > best) { best = v; bd = d; }
+        }
+        if (best >= o.minEdge) pts.push([x + nx * bd, y + ny * bd, best]);
+      }
+      if (pts.length < N * o.minSupport) { lines.push(null); continue; }
+      // khớp đường thẳng, bỏ dần các điểm lệch (chữ, bóng) rồi khớp lại
+      let line = null;
+      for (let it = 0; it < 3; it++) {
+        const sw = pts.reduce((t, p) => t + p[2], 0);
+        const mx = pts.reduce((t, p) => t + p[0] * p[2], 0) / sw, my = pts.reduce((t, p) => t + p[1] * p[2], 0) / sw;
+        let sxx = 0, syy = 0, sxy = 0;
+        for (const [x, y, w] of pts) { sxx += w * (x - mx) ** 2; syy += w * (y - my) ** 2; sxy += w * (x - mx) * (y - my); }
+        const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+        line = { p: [mx, my], d: [Math.cos(ang), Math.sin(ang)] };
+        const res = pts.map(([x, y]) => Math.abs((x - mx) * -line.d[1] + (y - my) * line.d[0]));
+        const sorted = [...res].sort((u, v) => u - v);
+        const lim = Math.max(1.5, sorted[Math.floor(sorted.length * 0.6)] * 2.5);
+        const keep = pts.filter((_, j) => res[j] <= lim);
+        if (keep.length === pts.length || keep.length < N * o.minSupport * 0.8) break;
+        pts = keep;
+      }
+      lines.push(line);
+    }
+    dx.delete(); dy.delete(); gray.delete();
+    const maxMove = diag * o.maxMoveRatio;
+    const out = q.map((p, i) => {
+      const l1 = lines[(i + 3) % 4], l2 = lines[i];
+      if (!l1 || !l2) return p;
+      const den = l1.d[0] * l2.d[1] - l1.d[1] * l2.d[0];
+      if (Math.abs(den) < 1e-6) return p;
+      const t = ((l2.p[0] - l1.p[0]) * l2.d[1] - (l2.p[1] - l1.p[1]) * l2.d[0]) / den;
+      const c = [l1.p[0] + l1.d[0] * t, l1.p[1] + l1.d[1] * t];
+      return Math.hypot(c[0] - p[0], c[1] - p[1]) > maxMove ? p : c;
+    });
+    if (!anglesOk(out)) return quadN;
+    return out.map(([x, y]) => [Math.min(1, Math.max(0, x / W)), Math.min(1, Math.max(0, y / H))]);
+  }
+
+  root.QuetDetect = { findQuad, orderQuad, refineHiRes };
 })(typeof self !== 'undefined' ? self : this);

@@ -1095,9 +1095,10 @@ async function cameraScreen(el, params, ctx) {
       let quad;
       if (shot.photo) {
         // ảnh chụp thật có thể khác khung với video: dò lại trên ảnh, không được thì quy đổi khung xanh
-        quad = (await engine.detectBlob(shot.blob)) || (live && mapQuad(live, shot)) || engine.FULL;
+        quad = (await engine.detectBlob(shot.blob)) || (live && await engine.refine(shot.blob, mapQuad(live, shot))) || engine.FULL;
       } else {
-        quad = live || (await engine.detectBlob(shot.blob)) || engine.FULL;
+        // khung xanh lúc chụp dò trên ảnh nhỏ: khớp lại cho sát mép giấy trên ảnh lớn
+        quad = (live && await engine.refine(shot.blob, live)) || (await engine.detectBlob(shot.blob)) || engine.FULL;
       }
       const blob = shot.blob;
       armed = false; captureSig = sig || signature(); lastCaptureAt = performance.now();
