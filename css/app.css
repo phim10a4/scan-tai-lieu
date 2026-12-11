@@ -252,8 +252,6 @@ img { display: block; }
 .cmp-btn[hidden] { display: none; }
 .slide img.orig { display: none; }
 .slide.orig-on img.orig[src] { display: block; }
-.orig-tag { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); white-space: nowrap; background: rgba(16, 24, 40, .88); color: #fff; font-size: 13px; font-weight: 600; padding: 8px 14px; border-radius: 999px; border: 1.5px solid #F79009; opacity: 0; transition: opacity .12s; pointer-events: none; z-index: 2; }
-.orig-tag.show { opacity: 1; }
 .pager-box { display: flex; align-items: center; background: #232A38; border-radius: 12px; height: 44px; }
 .pager-btn { width: 46px; height: 44px; display: grid; place-items: center; color: #F2F4F7; border-radius: 12px; }
 .pager-btn:disabled { color: #475467; }
