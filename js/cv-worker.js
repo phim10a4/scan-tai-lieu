@@ -233,20 +233,39 @@ function cleanBorder(img, band) {
   const inner = mask.roi(new cv.Rect(bw, bh, W - 2 * bw, H - 2 * bh));
   inner.setTo(new cv.Scalar(0));
   inner.delete();
-  const labels = new cv.Mat();
-  const n = cv.connectedComponents(mask, labels, 8, cv.CV_32S);
-  mask.delete();
+  const labels = new cv.Mat(), stats = new cv.Mat(), cent = new cv.Mat();
+  const n = cv.connectedComponentsWithStats(mask, labels, stats, cent, 8, cv.CV_32S);
+  mask.delete(); cent.delete();
   if (n > 1) {
-    const L = labels.data32S;
-    const hit = new Uint8Array(n);
-    for (let x = 0; x < W; x++) { hit[L[x]] = 1; hit[L[(H - 1) * W + x]] = 1; }
-    for (let y = 0; y < H; y++) { hit[L[y * W]] = 1; hit[L[y * W + W - 1]] = 1; }
-    hit[0] = 0;
-    const d = img.data;
-    for (let i = 0; i < L.length; i++) {
-      if (hit[L[i]]) { const o = i * ch; for (let c = 0; c < ch; c++) d[o + c] = (ch === 4 && c === 3) ? 255 : 255; }
+    const L = labels.data32S, S = stats.data32S; // mỗi mảng: x, y, w, h, diện tích
+    const erase = new Uint8Array(n);
+    for (let i = 1; i < n; i++) {
+      const x = S[i * 5], y = S[i * 5 + 1], w = S[i * 5 + 2], h = S[i * 5 + 3], area = S[i * 5 + 4];
+      const touchX = x === 0 || x + w === W, touchY = y === 0 || y + h === H;
+      if (!touchX && !touchY) continue;
+      // chỉ xóa thứ không phải nội dung: dải tối dài chạy dọc mép (mép bàn, bóng, giấy quăn)
+      // hoặc mảng tối đặc lớn ở góc. Chữ, số, logo sát mép đều nhỏ hoặc rỗng nên được giữ.
+      const along = Math.max(touchY ? w / W : 0, touchX ? h / H : 0);
+      const solid = area / (w * h);
+      if (area >= W * H * 0.0015 && solid >= 0.6) erase[i] = 1; // mảng đặc: xóa cả mảng
+      else if (along >= 0.15) erase[i] = 2;                      // dải dài: chỉ xóa phần sát mép
     }
+    const d = img.data;
+    const white = (idx) => { const o = idx * ch; for (let c = 0; c < ch; c++) d[o + c] = 255; };
+    // mảng đặc: xóa cả mảng
+    for (let i = 0; i < L.length; i++) if (erase[L[i]] === 1) white(i);
+    // dải dài: chỉ xóa những điểm nối thẳng từ mép vào (tối liền từ mép), phần dính sang ngang như chữ, số thì giữ
+    const maxIn = Math.max(bw, bh);
+    const walk = (start, step, count) => {
+      let idx = start;
+      const lab = L[idx];
+      if (!lab || erase[lab] !== 2) return;
+      for (let k = 0; k < count && L[idx] === lab; k++, idx += step) white(idx);
+    };
+    for (let x = 0; x < W; x++) { walk(x, W, Math.min(H, maxIn)); walk((H - 1) * W + x, -W, Math.min(H, maxIn)); }
+    for (let y = 0; y < H; y++) { walk(y * W, 1, Math.min(W, maxIn)); walk(y * W + W - 1, -1, Math.min(W, maxIn)); }
   }
+  stats.delete();
   labels.delete();
 }
 
@@ -274,7 +293,16 @@ function applyFilter(rgba, filter, band) {
     return flat;
   }
   const gray = new cv.Mat();
-  cv.cvtColor(rgb, gray, cv.COLOR_RGB2GRAY);
+  if (filter === 'bw') {
+    // đen trắng: lấy kênh màu tối nhất để chữ/số màu đỏ, xanh cũng thành đen, không bị mất
+    const chs = new cv.MatVector();
+    cv.split(rgb, chs);
+    const r = chs.get(0), g = chs.get(1), b = chs.get(2);
+    cv.min(r, g, gray); cv.min(gray, b, gray);
+    r.delete(); g.delete(); b.delete(); chs.delete();
+  } else {
+    cv.cvtColor(rgb, gray, cv.COLOR_RGB2GRAY);
+  }
   rgb.delete();
   const flat = flattenLight(gray);
   gray.delete();
