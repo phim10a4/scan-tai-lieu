@@ -27,6 +27,7 @@ function call(type, msg = {}, transfer = []) {
 
 const P = CONFIG.processing;
 const FULL = [[0, 0], [1, 0], [1, 1], [0, 1]];
+const isFull = (q) => JSON.stringify(q) === JSON.stringify(FULL);
 // khóa nhận diện ảnh đã nắn: đổi ảnh, góc cắt hoặc hướng xoay thì khóa đổi
 const partKey = (page, i) => {
   const p = page.parts[i];
@@ -46,18 +47,18 @@ export const engine = {
   // xử lý 1 trang: trả về { blob, thumb, w, h }
   process(page) {
     return call('process', {
-      parts: page.parts.map((p, i) => ({ blob: p.blob, quad: p.quad, rotation: p.rotation || 0, key: partKey(page, i) })),
+      parts: page.parts.map((p, i) => ({ blob: p.blob, quad: p.quad, rotation: p.rotation || 0, full: isFull(p.quad), key: partKey(page, i) })),
       filter: page.filter, kind: page.kind,
       outMaxSide: P.outputMaxSide, jpeg: P.jpegQuality, thumbMax: P.thumbMaxSide,
-      idCard: CONFIG.idCard,
+      idCard: CONFIG.idCard, trim: P.edgeTrim,
     });
   },
   previews(page, partIndex = 0) {
     const part = page.parts[partIndex];
     return call('previews', {
-      part: { blob: part.blob, quad: part.quad, rotation: part.rotation || 0 },
+      part: { blob: part.blob, quad: part.quad, rotation: part.rotation || 0, full: isFull(part.quad) },
       kind: page.kind, filters: CONFIG.filters.map((f) => f.id),
-      maxSide: P.previewMaxSide, idCard: CONFIG.idCard,
+      maxSide: P.previewMaxSide, idCard: CONFIG.idCard, trim: P.edgeTrim,
     });
   },
   scale(blob, maxSide, quality) { return call('scale', { blob, maxSide, quality }); },

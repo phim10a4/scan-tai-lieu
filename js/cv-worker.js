@@ -96,7 +96,31 @@ function findQuad(rgba, minAreaRatio) {
 // ---------- nắn thẳng ----------
 function dist(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
 
-function warp(rgba, quadN, maxSide, forceAspect) {
+// Tỉ lệ rộng/cao thật của tờ giấy, tính ngược từ phối cảnh (Zhang & He, 2007).
+// Chụp nghiêng thì cạnh xa bị co lại: đo thẳng cạnh sẽ ra tờ giấy bè ra.
+function trueAspect(q, W, H) {
+  const P = q.map(([x, y]) => [x - W / 2, y - H / 2, 1]);
+  const [m1, m2, m4, m3] = P; // tl, tr, br, bl
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const c = cross(m1, m4);
+  const d2 = dot(cross(m2, m4), m3), d3 = dot(cross(m3, m4), m2);
+  if (!d2 || !d3) return 0;
+  const k2 = dot(c, m3) / d2, k3 = dot(c, m2) / d3;
+  const n2 = m2.map((v, i) => k2 * v - m1[i]);
+  const n3 = m3.map((v, i) => k3 * v - m1[i]);
+  const diag = Math.hypot(W, H);
+  // tiêu cự: ước lượng từ ảnh; nếu vô lý thì dùng tiêu cự camera điện thoại thường gặp
+  let f2 = n2[2] * n3[2] ? -(n2[0] * n3[0] + n2[1] * n3[1]) / (n2[2] * n3[2]) : 0;
+  const lo = (0.5 * diag) ** 2, hi = (2.5 * diag) ** 2;
+  if (!(f2 >= lo && f2 <= hi)) f2 = (0.8 * diag) ** 2;
+  const a = Math.sqrt((n2[0] ** 2 + n2[1] ** 2) / f2 + n2[2] ** 2);
+  const b = Math.sqrt((n3[0] ** 2 + n3[1] ** 2) / f2 + n3[2] ** 2);
+  const r = a / b;
+  return Number.isFinite(r) && r > 0 ? r : 0;
+}
+
+function warp(rgba, quadN, maxSide, forceAspect, trim = 0) {
   const W = rgba.cols, H = rgba.rows;
   const q = quadN.map(([x, y]) => [x * W, y * H]);
   let w = Math.max(dist(q[0], q[1]), dist(q[3], q[2]));
@@ -104,11 +128,20 @@ function warp(rgba, quadN, maxSide, forceAspect) {
   if (forceAspect) {
     // giữ đúng tỉ lệ thẻ, theo chiều dài hơn
     if (w >= h) h = w / forceAspect; else w = h / forceAspect;
+  } else {
+    const r = trueAspect(q, W, H);
+    const naive = w / h;
+    if (r && r / naive < 1.6 && naive / r < 1.6) {
+      // giữ cạnh dài nhất đo được, cạnh kia theo tỉ lệ thật
+      if (w / r >= h) h = w / r; else w = h * r;
+    }
   }
   const s = Math.min(1, maxSide / Math.max(w, h));
   w = Math.max(1, Math.round(w * s)); h = Math.max(1, Math.round(h * s));
   const src = cv.matFromArray(4, 1, cv.CV_32FC2, q.flat());
-  const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+  // cắt bớt một viền mỏng để không dính mép bàn, bóng ở rìa giấy
+  const tx = w * trim, ty = h * trim;
+  const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [-tx, -ty, w + tx, -ty, w + tx, h + ty, -tx, h + ty]);
   const M = cv.getPerspectiveTransform(src, dst);
   const out = new cv.Mat();
   cv.warpPerspective(rgba, out, M, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
@@ -148,6 +181,28 @@ function levels(mat, black, white) {
   mat.convertTo(mat, -1, a, -black * a);
 }
 
+// làm nét nhẹ (unsharp mask)
+function sharpen(mat, amount) {
+  const blur = new cv.Mat();
+  cv.GaussianBlur(mat, blur, new cv.Size(0, 0), 1.3);
+  cv.addWeighted(mat, 1 + amount, blur, -amount, 0, mat);
+  blur.delete();
+}
+
+// tăng độ đậm màu mực (xanh, đỏ…) mà nền trắng vẫn trắng
+function boostInk(rgb, k) {
+  const hsv = new cv.Mat();
+  cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+  const ch = new cv.MatVector();
+  cv.split(hsv, ch);
+  const sat = ch.get(1);
+  sat.convertTo(sat, -1, k, 0);
+  ch.set(1, sat);
+  cv.merge(ch, hsv);
+  cv.cvtColor(hsv, rgb, cv.COLOR_HSV2RGB);
+  sat.delete(); ch.delete(); hsv.delete();
+}
+
 function applyFilter(rgba, filter) {
   const rgb = new cv.Mat();
   cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
@@ -155,8 +210,10 @@ function applyFilter(rgba, filter) {
 
   if (filter === 'doc') {
     const flat = flattenLight(rgb);
-    levels(flat, 40, 235);
     rgb.delete();
+    levels(flat, 55, 232);
+    sharpen(flat, 0.7);
+    boostInk(flat, 1.35);
     return flat;
   }
   const gray = new cv.Mat();
@@ -164,10 +221,11 @@ function applyFilter(rgba, filter) {
   rgb.delete();
   const flat = flattenLight(gray);
   gray.delete();
-  if (filter === 'gray') { levels(flat, 35, 240); return flat; }
+  if (filter === 'gray') { levels(flat, 50, 235); sharpen(flat, 0.6); return flat; }
   // đen trắng
   const bw = new cv.Mat();
-  cv.adaptiveThreshold(flat, bw, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY, 25, 18);
+  // nền đã được làm phẳng nên dùng 1 ngưỡng chung: nét to (thân nến, chữ đậm) không bị rỗng ruột
+  cv.threshold(flat, bw, 185, 255, cv.THRESH_BINARY);
   flat.delete();
   return bw;
 }
@@ -216,13 +274,13 @@ function cachePut(key, mat) {
   }
 }
 
-async function warpedPart(p, kind, maxSide, idCard) {
+async function warpedPart(p, kind, maxSide, idCard, trim) {
   const key = p.key ? `${p.key}|${maxSide}` : null;
   const hit = cacheGet(key);
   if (hit) return hit;
   const src = await blobToMat(p.blob, kind === 'preview' ? maxSide * 3 : 0);
   const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
-  let m = warp(src, p.quad, maxSide, aspect);
+  let m = warp(src, p.quad, maxSide, aspect, p.full ? 0 : trim);
   src.delete();
   let rot = p.rotation || 0;
   if (kind === 'id' && m.rows > m.cols) rot += 90; // thẻ chụp dọc thì xoay ngang
@@ -232,11 +290,11 @@ async function warpedPart(p, kind, maxSide, idCard) {
 }
 
 // ---------- xử lý 1 trang ----------
-async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, idCard }) {
+async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, idCard, trim }) {
   const outs = [];
   try {
     for (const p of parts) {
-      const m = await warpedPart(p, kind, outMaxSide, idCard);
+      const m = await warpedPart(p, kind, outMaxSide, idCard, trim);
       const f = applyFilter(m, filter);
       m.delete();
       outs.push(f);
@@ -257,11 +315,11 @@ async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, id
   }
 }
 
-async function previews({ part, kind, filters, maxSide, idCard }) {
+async function previews({ part, kind, filters, maxSide, idCard, trim }) {
   // ảnh xem trước của 4 bộ lọc, dùng cho thanh bộ lọc và để đổi bộ lọc tức thì
   const src = await blobToMat(part.blob, maxSide * 2.5);
   const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
-  let m = warp(src, part.quad, maxSide, aspect);
+  let m = warp(src, part.quad, maxSide, aspect, part.full ? 0 : trim);
   src.delete();
   let rot = part.rotation || 0;
   if (kind === 'id' && m.rows > m.cols) rot += 90;
