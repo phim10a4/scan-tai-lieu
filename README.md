@@ -27,7 +27,7 @@ Rồi mở http://localhost:8000. Camera chỉ chạy trên `localhost` hoặc t
 
 ## Đưa lên mạng (GitHub Pages)
 
-Settings → Pages → Source: *Deploy from a branch* → Branch: `main`, thư mục `/ (root)` → Save. Sau 1–2 phút app có ở địa chỉ `https://<tên-tài-khoản>.github.io/scan-tai-lieu/`.
+Settings → Pages → Source: *Deploy from a branch* → Branch: `main`, thư mục `/ (root)` → Save. Sau 1–2 phút app có ở địa chỉ `https://<tên-tài-khoản>.github.io/Scan-tai-lieu/`.
 
 Mỗi lần cập nhật code, tăng `VERSION` trong `sw.js` để điện thoại tải bản mới.
 
