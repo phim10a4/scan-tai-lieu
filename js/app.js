@@ -1500,6 +1500,7 @@ async function cropScreen(el, params) {
     </header>
     ${isId ? '<div class="crop-seg"><div class="seg dark"><button class="on" data-part="0">Mặt trước</button><button data-part="1">Mặt sau</button></div></div>' : ''}
     <div class="crop-stage"><canvas></canvas><canvas class="loupe" width="240" height="240"></canvas></div>
+    ${localStorage.getItem('hint.crop.v17') ? '' : '<div class="crop-hint"><span>Mới: kéo <b>thanh giữa mỗi cạnh</b> để dời cả cạnh. Thả tay gần mép giấy thì khung tự bám vào mép.</span><button data-act="hint-ok">Đã hiểu</button></div>'}
     <div class="crop-tools">
       <button class="btn secondary dark" data-act="auto">Tự nhận mép</button>
       <button class="btn secondary dark" data-act="full">Lấy cả ảnh</button>
@@ -1510,14 +1511,115 @@ async function cropScreen(el, params) {
   const g = cv.getContext('2d');
   const loupe = $('.loupe', el);
   const lg = loupe.getContext('2d');
+  const CC = CONFIG.crop;
   let box = null; // vùng vẽ ảnh
-  let drag = -1;
+  let drag = null; // { type: 'corner' | 'side', i, x0, y0, q0 }
+  let edges = null; // bản đồ độ dốc sáng để bám mép giấy
+  let green = [false, false, false, false]; // cạnh đang bám mép thật
+  let snapTag = null; // vị trí nhãn "Đã bám mép giấy"
 
   async function loadPart() {
     if (bmp) bmp.close();
     bmp = await createImageBitmap(page.parts[part].blob);
+    edges = null;
+    green = [false, false, false, false];
     layout();
+    setTimeout(buildEdges, 30);
   }
+
+  // Ảnh xám thu nhỏ + đạo hàm Sobel, dùng để tìm mép giấy gần chỗ ngón tay thả
+  function buildEdges() {
+    if (!bmp) return;
+    const s = Math.min(1, CC.edgeMaxSide / Math.max(bmp.width, bmp.height));
+    const w = Math.max(8, Math.round(bmp.width * s)), h = Math.max(8, Math.round(bmp.height * s));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const cx = c.getContext('2d', { willReadFrequently: true });
+    cx.drawImage(bmp, 0, 0, w, h);
+    const d = cx.getImageData(0, 0, w, h).data;
+    const gr = new Float32Array(w * h);
+    for (let i = 0, j = 0; i < gr.length; i++, j += 4) gr[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+    const gx = new Float32Array(w * h), gy = new Float32Array(w * h);
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        const tl = gr[i - w - 1], t = gr[i - w], tr = gr[i - w + 1];
+        const l = gr[i - 1], r = gr[i + 1];
+        const bl = gr[i + w - 1], b = gr[i + w], br = gr[i + w + 1];
+        gx[i] = (tr + 2 * r + br - tl - 2 * l - bl) / 8;
+        gy[i] = (bl + 2 * b + br - tl - 2 * t - tr) / 8;
+      }
+    }
+    edges = { w, h, gx, gy };
+  }
+
+  // Tìm đường mép mạnh nhất gần đoạn P0-P1 (toạ độ 0..1).
+  // r0, r1: khoảng dò (pixel màn hình) theo pháp tuyến ở hai đầu đoạn.
+  function bestLine(P0, P1, r0, r1) {
+    if (!edges) return null;
+    const { w, h, gx, gy } = edges;
+    const k = w / box.w; // pixel màn hình -> pixel bản đồ mép
+    const ax = P0[0] * w, ay = P0[1] * h, bx = P1[0] * w, by = P1[1] * h;
+    const L = Math.hypot(bx - ax, by - ay);
+    if (L < 20) return null;
+    const nx = -(by - ay) / L, ny = (bx - ax) / L;
+    const R0 = r0 * k, R1 = r1 * k;
+    const step = Math.max(1, Math.max(R0, R1) / 18);
+    const nA = Math.floor(R0 / step), nB = Math.floor(R1 / step);
+    const GA = 2 * nA + 1, GB = 2 * nB + 1;
+    const grid = new Float32Array(GA * GB).fill(-1);
+    const N = 40;
+    for (let ia = 0; ia < GA; ia++) {
+      const a = (ia - nA) * step;
+      for (let ib = 0; ib < GB; ib++) {
+        const b = (ib - nB) * step;
+        const x0 = ax + nx * a, y0 = ay + ny * a, x1 = bx + nx * b, y1 = by + ny * b;
+        const ll = Math.hypot(x1 - x0, y1 - y0);
+        const mx = -(y1 - y0) / ll, my = (x1 - x0) / ll;
+        let sum = 0, cnt = 0;
+        for (let t = 0; t < N; t++) {
+          const u = 0.08 + 0.84 * t / (N - 1);
+          const px = Math.round(x0 + (x1 - x0) * u), py = Math.round(y0 + (y1 - y0) * u);
+          if (px < 1 || py < 1 || px >= w - 1 || py >= h - 1) continue;
+          const i = py * w + px;
+          sum += gx[i] * mx + gy[i] * my; cnt++;
+        }
+        if (cnt >= N * 0.6) grid[ia * GB + ib] = Math.abs(sum) / cnt;
+      }
+    }
+    const vals = Array.from(grid).filter((v) => v >= 0).sort((p, q) => p - q);
+    if (!vals.length) return null;
+    const floor = Math.max(CC.snapMinEdge, vals[vals.length >> 1] * CC.snapContrast);
+    // Chọn mép GẦN ngón tay nhất (không phải mép đậm nhất): xấp giấy có nhiều mép song song,
+    // mép tờ trên cùng thường mờ hơn mép xấp bên dưới.
+    let best = null, bd = Infinity;
+    for (let ia = 0; ia < GA; ia++) {
+      for (let ib = 0; ib < GB; ib++) {
+        const v = grid[ia * GB + ib];
+        if (v < floor) continue;
+        let peak = true;
+        for (let da = -1; da <= 1 && peak; da++) for (let db = -1; db <= 1; db++) {
+          const ja = ia + da, jb = ib + db;
+          if ((da || db) && ja >= 0 && jb >= 0 && ja < GA && jb < GB && grid[ja * GB + jb] > v) { peak = false; break; }
+        }
+        if (!peak) continue;
+        const d = Math.abs(ia - nA) * step / Math.max(R0, 1e-6) + Math.abs(ib - nB) * step / Math.max(R1, 1e-6) - v * 1e-4;
+        if (d < bd) { bd = d; best = [ia, ib]; }
+      }
+    }
+    if (!best) return null;
+    const a = (best[0] - nA) * step, b = (best[1] - nB) * step;
+    return [[(ax + nx * a) / w, (ay + ny * a) / h], [(bx + nx * b) / w, (by + ny * b) / h]];
+  }
+
+  function cross(P, Q, R, S) {
+    const d1x = Q[0] - P[0], d1y = Q[1] - P[1], d2x = S[0] - R[0], d2y = S[1] - R[1];
+    const den = d1x * d2y - d1y * d2x;
+    if (Math.abs(den) < 1e-9) return null;
+    const t = ((R[0] - P[0]) * d2y - (R[1] - P[1]) * d2x) / den;
+    return [P[0] + d1x * t, P[1] + d1y * t];
+  }
+  const clamp01 = ([x, y]) => [Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))];
 
   function layout() {
     const dpr = window.devicePixelRatio || 1;
@@ -1535,8 +1637,8 @@ async function cropScreen(el, params) {
     let sign = 0;
     for (let i = 0; i < 4; i++) {
       const a = q[i], b = q[(i + 1) % 4], c = q[(i + 2) % 4];
-      const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
-      const sg = Math.sign(cross);
+      const cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+      const sg = Math.sign(cr);
       if (!sg) return false;
       if (sign && sg !== sign) return false;
       sign = sg;
@@ -1545,11 +1647,13 @@ async function cropScreen(el, params) {
     for (let i = 0; i < 4; i++) area += q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1];
     return Math.abs(area) / 2 > 0.02;
   };
+  const mid = (q, i) => { const a = q[i], b = q[(i + 1) % 4]; return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; };
 
   function draw() {
     if (!box) return;
     const q = quads[part];
     const ok = valid(q);
+    const BLUE = ok ? '#4C82FF' : '#F25555', GREEN = '#22C55E';
     g.setTransform(box.dpr, 0, 0, box.dpr, 0, 0);
     g.clearRect(0, 0, cv.width, cv.height);
     g.drawImage(bmp, box.x, box.y, box.w, box.h);
@@ -1563,58 +1667,153 @@ async function cropScreen(el, params) {
     g.closePath();
     g.fill('evenodd');
     g.restore();
-    g.beginPath();
-    pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
-    g.closePath();
-    g.lineWidth = 2.5;
-    g.strokeStyle = ok ? '#4C82FF' : '#F25555';
-    g.stroke();
+    // 4 cạnh (cạnh đã bám mép giấy thì màu xanh lá)
+    g.lineCap = 'round';
+    for (let i = 0; i < 4; i++) {
+      const a = pts[i], b = pts[(i + 1) % 4];
+      g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]);
+      g.lineWidth = green[i] && ok ? 3.5 : 2.5;
+      g.strokeStyle = green[i] && ok ? GREEN : BLUE;
+      g.stroke();
+    }
+    // thanh giữa mỗi cạnh: kéo để dời cả cạnh
+    for (let i = 0; i < 4; i++) {
+      const a = pts[i], b = pts[(i + 1) % 4];
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (L < 70) continue;
+      const ux = (b[0] - a[0]) / L, uy = (b[1] - a[1]) / L;
+      const cx = (a[0] + b[0]) / 2, cy = (a[1] + b[1]) / 2;
+      const half = drag && drag.type === 'side' && drag.i === i ? 17 : 14;
+      const col = green[i] && ok ? GREEN : (ok ? '#2F6BFF' : '#F25555');
+      g.beginPath(); g.moveTo(cx - ux * half, cy - uy * half); g.lineTo(cx + ux * half, cy + uy * half);
+      g.lineWidth = 13; g.strokeStyle = col; g.stroke();
+      g.lineWidth = 7; g.strokeStyle = 'rgba(255,255,255,.97)'; g.stroke();
+    }
     pts.forEach(([x, y], i) => {
-      g.beginPath(); g.arc(x, y, drag === i ? 15 : 12, 0, Math.PI * 2);
+      const on = drag && drag.type === 'corner' && drag.i === i;
+      const gc = green[i] && green[(i + 3) % 4] && ok;
+      g.beginPath(); g.arc(x, y, on ? 15 : 12, 0, Math.PI * 2);
       g.fillStyle = 'rgba(255,255,255,.95)'; g.fill();
-      g.lineWidth = 3; g.strokeStyle = ok ? '#2F6BFF' : '#F25555'; g.stroke();
+      g.lineWidth = 3; g.strokeStyle = gc ? GREEN : (ok ? '#2F6BFF' : '#F25555'); g.stroke();
     });
+    if (snapTag && ok) {
+      const txt = '✓ Đã bám mép giấy';
+      g.font = '600 13px system-ui, sans-serif';
+      const tw = g.measureText(txt).width + 22, th = 28;
+      let tx = Math.min(Math.max(snapTag[0] - tw / 2, 6), stage.clientWidth - tw - 6);
+      let ty = Math.max(snapTag[1] - 58, 6);
+      g.fillStyle = GREEN;
+      g.beginPath();
+      const r = 14;
+      g.moveTo(tx + r, ty); g.arcTo(tx + tw, ty, tx + tw, ty + th, r); g.arcTo(tx + tw, ty + th, tx, ty + th, r);
+      g.arcTo(tx, ty + th, tx, ty, r); g.arcTo(tx, ty, tx + tw, ty, r); g.closePath(); g.fill();
+      g.fillStyle = '#fff'; g.textBaseline = 'middle';
+      g.fillText(txt, tx + 11, ty + th / 2 + 1);
+    }
     $('[data-act="apply"]', el).disabled = !ok;
   }
 
-  function drawLoupe(i) {
-    const [sx, sy] = toScreen(quads[part][i]);
+  // Kính lúp: phóng to quanh góc (hoặc giữa cạnh) đang kéo, vẽ cả khung để thấy rõ mép
+  function drawLoupe() {
+    const q = quads[part];
+    const c = drag.type === 'corner' ? q[drag.i] : mid(q, drag.i);
+    const [sx] = toScreen(c);
     const left = sx < stage.clientWidth / 2;
     loupe.style.left = left ? 'auto' : '16px';
     loupe.style.right = left ? '16px' : 'auto';
     loupe.classList.add('show');
     const zoom = 2.4;
     const srcSize = 120 / zoom / box.w * bmp.width;
-    const [nx, ny] = quads[part][i];
+    const cx = c[0] * bmp.width, cy = c[1] * bmp.height;
+    const L = ([x, y]) => [120 + (x * bmp.width - cx) * 240 / srcSize, 120 + (y * bmp.height - cy) * 240 / srcSize];
     lg.clearRect(0, 0, 240, 240);
     lg.save();
     lg.beginPath(); lg.arc(120, 120, 120, 0, Math.PI * 2); lg.clip();
     lg.fillStyle = '#111'; lg.fillRect(0, 0, 240, 240);
-    lg.drawImage(bmp, nx * bmp.width - srcSize / 2, ny * bmp.height - srcSize / 2, srcSize, srcSize, 0, 0, 240, 240);
-    lg.strokeStyle = '#4C82FF'; lg.lineWidth = 3;
-    lg.beginPath(); lg.moveTo(120, 96); lg.lineTo(120, 144); lg.moveTo(96, 120); lg.lineTo(144, 120); lg.stroke();
+    lg.drawImage(bmp, cx - srcSize / 2, cy - srcSize / 2, srcSize, srcSize, 0, 0, 240, 240);
+    lg.lineCap = 'round';
+    for (let i = 0; i < 4; i++) {
+      const a = L(q[i]), b = L(q[(i + 1) % 4]);
+      lg.beginPath(); lg.moveTo(a[0], a[1]); lg.lineTo(b[0], b[1]);
+      lg.lineWidth = 3; lg.strokeStyle = green[i] ? '#22C55E' : '#4C82FF'; lg.stroke();
+    }
+    if (drag.type === 'corner') {
+      lg.strokeStyle = 'rgba(255,255,255,.9)'; lg.lineWidth = 1.5;
+      lg.beginPath(); lg.moveTo(120, 104); lg.lineTo(120, 136); lg.moveTo(104, 120); lg.lineTo(136, 120); lg.stroke();
+    }
     lg.restore();
+  }
+
+  function hideHint() {
+    const h = $('.crop-hint', el);
+    if (h) h.remove();
+    try { localStorage.setItem('hint.crop.v17', '1'); } catch (e) { /* bỏ qua */ }
   }
 
   cv.addEventListener('pointerdown', (e) => {
     const r = cv.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top;
-    let best = -1, bd = 44;
-    quads[part].forEach((p, i) => { const [px, py] = toScreen(p); const d = Math.hypot(px - x, py - y); if (d < bd) { bd = d; best = i; } });
-    if (best < 0) return;
-    drag = best;
+    const q = quads[part];
+    let best = null, bd = CC.handleHitPx;
+    q.forEach((p, i) => {
+      const [px, py] = toScreen(p); const d = Math.hypot(px - x, py - y) - 6; // ưu tiên góc
+      if (d < bd) { bd = d; best = { type: 'corner', i }; }
+    });
+    for (let i = 0; i < 4; i++) {
+      const [px, py] = toScreen(mid(q, i)); const d = Math.hypot(px - x, py - y);
+      if (d < bd) { bd = d; best = { type: 'side', i }; }
+    }
+    if (!best) return;
+    drag = { ...best, x0: x, y0: y, q0: q.map((p) => [...p]) };
+    if (!edges) buildEdges();
+    hideHint();
     cv.setPointerCapture(e.pointerId);
-    draw(); drawLoupe(best);
+    draw(); drawLoupe();
   });
+
   cv.addEventListener('pointermove', (e) => {
-    if (drag < 0) return;
+    if (!drag) return;
     const r = cv.getBoundingClientRect();
-    const nx = Math.min(1, Math.max(0, (e.clientX - r.left - box.x) / box.w));
-    const ny = Math.min(1, Math.max(0, (e.clientY - r.top - box.y) / box.h));
-    quads[part][drag] = [nx, ny];
-    draw(); drawLoupe(drag);
+    const dx = (e.clientX - r.left - drag.x0) / box.w, dy = (e.clientY - r.top - drag.y0) / box.h;
+    const q0 = drag.q0, q = q0.map((p) => [...p]);
+    const R = CC.snapRadiusPx;
+    snapTag = null;
+    if (drag.type === 'corner') {
+      // kéo tương đối: góc đi theo độ dời của ngón tay, không nhảy tới dưới ngón tay
+      const i = drag.i, ip = (i + 3) % 4, inx = (i + 1) % 4;
+      const P = clamp01([q0[i][0] + dx, q0[i][1] + dy]);
+      const la = bestLine(q0[ip], P, R * CC.cornerFarRatio, R);
+      const lb = bestLine(q0[inx], P, R * CC.cornerFarRatio, R);
+      let C = P;
+      if (la && lb) {
+        const X = cross(la[0], la[1], lb[0], lb[1]);
+        const far = X && Math.hypot((X[0] - P[0]) * box.w, (X[1] - P[1]) * box.h) > R * 1.6;
+        C = X && !far ? X : la[1];
+      } else if (la) C = la[1];
+      else if (lb) C = lb[1];
+      q[i] = clamp01(C);
+      green[ip] = !!la; green[i] = !!lb;
+      if (la || lb) snapTag = toScreen(q[i]);
+    } else {
+      // dời cả cạnh song song, hai góc trượt theo hai cạnh kề
+      const i = drag.i, j = (i + 1) % 4, ip = (i + 3) % 4, jn = (j + 1) % 4;
+      const A = toScreen(q0[i]), B = toScreen(q0[j]);
+      const L = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1;
+      const nx = -(B[1] - A[1]) / L, ny = (B[0] - A[0]) / L;
+      const off = dx * box.w * nx + dy * box.h * ny;
+      const toN = ([sx, sy]) => [(sx - box.x) / box.w, (sy - box.y) / box.h];
+      let a = toN([A[0] + nx * off, A[1] + ny * off]), b = toN([B[0] + nx * off, B[1] + ny * off]);
+      const sl = bestLine(a, b, R, R);
+      if (sl) { [a, b] = sl; }
+      const ci = cross(a, b, q0[ip], q0[i]), cj = cross(a, b, q0[j], q0[jn]);
+      if (ci && cj) { q[i] = clamp01(ci); q[j] = clamp01(cj); }
+      green[i] = !!sl;
+      if (sl) snapTag = toScreen(mid(q, i));
+    }
+    quads[part] = q;
+    draw(); drawLoupe();
   });
-  const end = () => { drag = -1; loupe.classList.remove('show'); draw(); };
+  const end = () => { drag = null; snapTag = null; loupe.classList.remove('show'); draw(); };
   cv.addEventListener('pointerup', end);
   cv.addEventListener('pointercancel', end);
 
@@ -1632,10 +1831,11 @@ async function cropScreen(el, params) {
     }
     switch (b.dataset.act) {
       case 'cancel': history.back(); break;
-      case 'full': quads[part] = engine.FULL.map((p) => [...p]); draw(); break;
+      case 'hint-ok': hideHint(); break;
+      case 'full': quads[part] = engine.FULL.map((p) => [...p]); green = [false, false, false, false]; draw(); break;
       case 'auto': {
         const q = await engine.detectBlob(page.parts[part].blob);
-        if (q) { quads[part] = q; draw(); } else toast('Không tìm thấy mép giấy, hãy kéo 4 góc');
+        if (q) { quads[part] = q; green = [false, false, false, false]; draw(); } else toast('Không tìm thấy mép giấy, hãy kéo 4 góc');
         break;
       }
       case 'apply': {

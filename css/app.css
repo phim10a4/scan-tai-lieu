@@ -278,6 +278,9 @@ img { display: block; }
 .crop-stage canvas:first-child { position: absolute; inset: 0; }
 .loupe { position: absolute; top: 12px; width: 120px; height: 120px; border-radius: 50%; border: 3px solid #fff; box-shadow: var(--shadow-2); opacity: 0; transform: scale(.85); transition: opacity .12s, transform .12s; pointer-events: none; }
 .loupe.show { opacity: 1; transform: none; }
+.crop-hint { display: flex; align-items: center; gap: 10px; margin: 8px 16px 0; padding: 9px 12px; border: 1.5px dashed #F59E0B; border-radius: 12px; color: #FDE68A; font-size: 13px; line-height: 1.4; background: rgba(245, 158, 11, .08); }
+.crop-hint b { color: #fff; }
+.crop-hint button { flex: none; border: 0; background: #F59E0B; color: #1F1300; font-weight: 600; font-size: 13px; padding: 6px 10px; border-radius: 8px; }
 .crop-tools { display: flex; gap: 10px; padding: 12px 16px calc(14px + var(--sab)); }
 .crop-tools .btn { flex: 1; height: 46px; font-size: 15px; }
 

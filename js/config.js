@@ -2,7 +2,7 @@
 // Mọi thông số chỉnh được của app nằm ở đây.
 export const CONFIG = {
   appName: 'Quét PDF',
-  version: '1.6.1',
+  version: '1.7.0',
 
   camera: {
     idealWidth: 3840,          // xin độ phân giải cao nhất có thể
@@ -38,6 +38,16 @@ export const CONFIG = {
     edgeTrim: 0,               // cắt bớt viền mỏng quanh trang (tỉ lệ)
     borderClean: 0,            // tô trắng mảng tối dính mép (tỉ lệ dải mép)
     removeBinding: null,       // bỏ gáy lò xo, lỗ bấm (null = tắt)
+    shape: {
+      // Tỉ lệ khổ giấy chuẩn (cạnh dài / cạnh ngắn). Tỉ lệ đo được gần một khổ chuẩn thì lấy đúng khổ đó,
+      // để trang không bị dẹt/dài ra vài %.
+      snapRatios: [1.4142, 1.2941, 1.6471], // A4/A5/B5..., Letter, Legal
+      snapTol: 0.04,           // lệch tối đa 4% thì mới nắn về khổ chuẩn
+      // Xoay thẳng phần chữ/dòng kẻ còn nghiêng nhẹ sau khi nắn (do khung lệch chút ít)
+      deskewMaxDeg: 4,         // chỉ sửa khi nghiêng không quá 4 độ (0 = tắt)
+      deskewMinDeg: 0.3,       // nghiêng ít hơn thì để nguyên
+      deskewGain: 1.8,         // dòng chữ phải thẳng hàng hơn rõ rệt (x1.8) mới xoay; chữ viết tay nghiêng thì để nguyên
+    },
     defaultFilter: 'doc',
   },
 
@@ -51,6 +61,15 @@ export const CONFIG = {
   ],
 
   // Kích thước giấy theo point (1/72 inch)
+  // Màn Cắt góc
+  crop: {
+    handleHitPx: 40,           // bán kính chạm trúng góc / thanh giữa cạnh
+    snapRadiusPx: 16,          // thả cạnh cách mép giấy thật trong khoảng này (px màn hình) thì tự bám
+    snapMinEdge: 3,            // độ tương phản tối thiểu của mép (mức xám/px) — mép tờ trắng trên xấp trắng rất mờ
+    snapContrast: 1.6,         // mép phải rõ hơn hẳn vùng xung quanh (x1.6)
+    cornerFarRatio: 0.35,      // khi kéo góc: cho cạnh xoay nhẹ quanh góc bên kia
+    edgeMaxSide: 900,          // ảnh thu nhỏ để dò mép
+  },
   pageSizes: [
     { id: 'a4', label: 'A4', w: 595.28, h: 841.89 },
     { id: 'fit', label: 'Vừa ảnh' },

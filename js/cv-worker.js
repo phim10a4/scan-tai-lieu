@@ -126,7 +126,70 @@ function trueAspect(q, W, H) {
   return Number.isFinite(r) && r > 0 ? r : 0;
 }
 
-function warp(rgba, quadN, maxSide, forceAspect, trim = 0) {
+// cấu hình nắn khổ giấy / xoay thẳng (engine gửi kèm mỗi lần xử lý)
+let SHAPE = null;
+
+function snapRatio(w, h) {
+  if (!SHAPE || !SHAPE.snapRatios) return [w, h];
+  const long = Math.max(w, h), short = Math.min(w, h), r = long / short;
+  let best = 0, bd = SHAPE.snapTol;
+  for (const s of SHAPE.snapRatios) { const d = Math.abs(r / s - 1); if (d <= bd) { bd = d; best = s; } }
+  if (!best) return [w, h];
+  // giữ cạnh dài, chỉnh cạnh ngắn
+  return w >= h ? [w, w / best] : [h / best, h];
+}
+
+// Ước lượng góc nghiêng của chữ/dòng kẻ: xoay thử, chọn góc làm các hàng (hoặc cột) chữ thẳng hàng nhất.
+function skewAngle(m) {
+  const cfg = SHAPE;
+  const s = Math.min(1, 700 / Math.max(m.cols, m.rows));
+  const g = new cv.Mat(), b = new cv.Mat(), r = new cv.Mat();
+  try {
+    const sm = new cv.Mat();
+    cv.resize(m, sm, new cv.Size(Math.max(1, Math.round(m.cols * s)), Math.max(1, Math.round(m.rows * s))), 0, 0, cv.INTER_AREA);
+    cv.cvtColor(sm, g, cv.COLOR_RGBA2GRAY); sm.delete();
+    cv.adaptiveThreshold(g, b, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY_INV, 25, 15);
+    const W = b.cols, H = b.rows, c = new cv.Point(W / 2, H / 2);
+    // bỏ 8% mép (bóng, mép giấy khác)
+    const x0 = Math.round(W * 0.08), x1 = Math.round(W * 0.92), y0 = Math.round(H * 0.08), y1 = Math.round(H * 0.92);
+    const sharp = (deg) => {
+      const M = cv.getRotationMatrix2D(c, deg, 1);
+      cv.warpAffine(b, r, M, new cv.Size(W, H), cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
+      M.delete();
+      const d = r.data, rows = new Float64Array(H), cols = new Float64Array(W);
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (d[y * W + x]) { rows[y]++; cols[x]++; }
+      const v = (a, lo, hi) => { let t = 0, t2 = 0; for (let i = lo + 1; i < hi; i++) { const e = a[i] - a[i - 1]; t2 += e * e; } return t2; };
+      return Math.max(v(rows, y0, y1), v(cols, x0, x1));
+    };
+    const base = sharp(0);
+    if (!base) return 0;
+    let best = 0, bv = base;
+    for (let a = -cfg.deskewMaxDeg; a <= cfg.deskewMaxDeg + 1e-9; a += 0.5) {
+      if (Math.abs(a) < 1e-9) continue;
+      const v = sharp(a); if (v > bv) { bv = v; best = a; }
+    }
+    for (const a of [best - 0.25, best + 0.25]) {
+      if (Math.abs(a) > cfg.deskewMaxDeg) continue;
+      const v = sharp(a); if (v > bv) { bv = v; best = a; }
+    }
+    if (Math.abs(best) < cfg.deskewMinDeg || bv < base * cfg.deskewGain) return 0;
+    return best;
+  } finally { g.delete(); b.delete(); r.delete(); }
+}
+
+function deskew(m) {
+  if (!SHAPE || !SHAPE.deskewMaxDeg) return m;
+  let a = 0;
+  try { a = skewAngle(m); } catch (e) { a = 0; }
+  if (!a) return m;
+  const out = new cv.Mat();
+  const M = cv.getRotationMatrix2D(new cv.Point(m.cols / 2, m.rows / 2), a, 1);
+  cv.warpAffine(m, out, M, new cv.Size(m.cols, m.rows), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+  M.delete(); m.delete();
+  return out;
+}
+
+function warp(rgba, quadN, maxSide, forceAspect, trim = 0, snap = true) {
   const W = rgba.cols, H = rgba.rows;
   const q = quadN.map(([x, y]) => [x * W, y * H]);
   let w = Math.max(dist(q[0], q[1]), dist(q[3], q[2]));
@@ -141,6 +204,7 @@ function warp(rgba, quadN, maxSide, forceAspect, trim = 0) {
       // giữ cạnh dài nhất đo được, cạnh kia theo tỉ lệ thật
       if (w / r >= h) h = w / r; else w = h * r;
     }
+    if (snap) [w, h] = snapRatio(w, h);
   }
   const s = Math.min(1, maxSide / Math.max(w, h));
   w = Math.max(1, Math.round(w * s)); h = Math.max(1, Math.round(h * s));
@@ -450,9 +514,9 @@ async function warpedPart(p, kind, maxSide, idCard, trim, binding) {
   if (hit) return hit;
   const src = await blobToMat(p.blob, kind === 'preview' ? maxSide * 3 : 0);
   const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
-  let m = warp(src, p.quad, maxSide, aspect, p.full ? 0 : trim);
+  let m = warp(src, p.quad, maxSide, aspect, p.full ? 0 : trim, !p.full);
   src.delete();
-  if (kind !== 'id' && !p.full) m = trimBinding(m, binding);
+  if (kind !== 'id' && !p.full) m = deskew(trimBinding(m, binding));
   let rot = p.rotation || 0;
   if (kind === 'id' && m.rows > m.cols) rot += 90; // thẻ chụp dọc thì xoay ngang
   m = rotate(m, rot);
@@ -461,7 +525,8 @@ async function warpedPart(p, kind, maxSide, idCard, trim, binding) {
 }
 
 // ---------- xử lý 1 trang ----------
-async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, idCard, trim, binding, borderBand }) {
+async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, idCard, trim, binding, borderBand, shape }) {
+  if (shape) SHAPE = shape;
   const outs = [];
   try {
     for (const p of parts) {
@@ -486,13 +551,14 @@ async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, id
   }
 }
 
-async function previews({ part, kind, filters, maxSide, idCard, trim, binding, borderBand }) {
+async function previews({ part, kind, filters, maxSide, idCard, trim, binding, borderBand, shape }) {
+  if (shape) SHAPE = shape;
   // ảnh xem trước của 4 bộ lọc, dùng cho thanh bộ lọc và để đổi bộ lọc tức thì
   const src = await blobToMat(part.blob, maxSide * 2.5);
   const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
-  let m = warp(src, part.quad, maxSide, aspect, part.full ? 0 : trim);
+  let m = warp(src, part.quad, maxSide, aspect, part.full ? 0 : trim, !part.full);
   src.delete();
-  if (kind !== 'id' && !part.full) m = trimBinding(m, binding);
+  if (kind !== 'id' && !part.full) m = deskew(trimBinding(m, binding));
   let rot = part.rotation || 0;
   if (kind === 'id' && m.rows > m.cols) rot += 90;
   m = rotate(m, rot);
