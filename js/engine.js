@@ -27,6 +27,11 @@ function call(type, msg = {}, transfer = []) {
 
 const P = CONFIG.processing;
 const FULL = [[0, 0], [1, 0], [1, 1], [0, 1]];
+// khóa nhận diện ảnh đã nắn: đổi ảnh, góc cắt hoặc hướng xoay thì khóa đổi
+const partKey = (page, i) => {
+  const p = page.parts[i];
+  return `${page.id}:${i}:${p.blob.size}:${p.quad.flat().map((v) => v.toFixed(4)).join(',')}:${p.rotation || 0}:${page.kind}`;
+};
 
 export const engine = {
   ready: readyP,
@@ -41,7 +46,7 @@ export const engine = {
   // xử lý 1 trang: trả về { blob, thumb, w, h }
   process(page) {
     return call('process', {
-      parts: page.parts.map((p) => ({ blob: p.blob, quad: p.quad, rotation: p.rotation || 0 })),
+      parts: page.parts.map((p, i) => ({ blob: p.blob, quad: p.quad, rotation: p.rotation || 0, key: partKey(page, i) })),
       filter: page.filter, kind: page.kind,
       outMaxSide: P.outputMaxSide, jpeg: P.jpegQuality, thumbMax: P.thumbMaxSide,
       idCard: CONFIG.idCard,

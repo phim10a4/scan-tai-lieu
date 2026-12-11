@@ -361,3 +361,16 @@ img { display: block; }
 }
 
 .format-card { margin: 4px 0 14px; padding-top: 14px; padding-bottom: 14px; }
+
+/* đang làm nét ảnh sau khi đổi bộ lọc: không làm tối ảnh, chỉ hiện nhãn nhỏ */
+.slide.busy.has-img .slide-busy { display: none; }
+.slide.busy img { filter: none; }
+.slide-refine {
+  position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+  display: none; align-items: center; gap: 6px; white-space: nowrap;
+  background: rgba(11, 15, 23, .72); color: #fff; font-size: 12.5px; font-weight: 500;
+  padding: 6px 12px; border-radius: 999px; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+.slide.busy.has-img .slide-refine { display: flex; }
+.spinner.light { border-color: rgba(255, 255, 255, .25); border-top-color: #fff; margin-right: 0; }
+.slide { scroll-snap-stop: always; }

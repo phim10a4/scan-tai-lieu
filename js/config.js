@@ -2,7 +2,7 @@
 // Mọi thông số chỉnh được của app nằm ở đây.
 export const CONFIG = {
   appName: 'Quét PDF',
-  version: '1.1.0',
+  version: '1.2.0',
 
   camera: {
     idealWidth: 3840,          // xin độ phân giải cao nhất có thể
@@ -27,7 +27,7 @@ export const CONFIG = {
     originalMaxSide: 3000,     // ảnh gốc lưu lại để chỉnh sau
     outputMaxSide: 2400,       // ảnh sau khi nắn thẳng
     thumbMaxSide: 360,
-    previewMaxSide: 220,       // ảnh xem trước của bộ lọc
+    previewMaxSide: 560,       // ảnh xem trước của bộ lọc (cũng hiện tạm khi vừa đổi bộ lọc)
     jpegQuality: 0.9,
     defaultFilter: 'doc',
   },

@@ -2,7 +2,7 @@
    Chạy riêng để giao diện luôn mượt. Dùng OpenCV.js. */
 /* global cv */
 self.Module = {};
-importScripts('../vendor/opencv.js');
+importScripts('../vendor/opencv.js', 'detect.js');
 
 let ready = null;
 function whenReady() {
@@ -87,72 +87,10 @@ async function scaleBlob(blob, maxSide, quality) {
   return { blob: out, w, h };
 }
 
-// ---------- dò mép giấy ----------
+// ---------- dò mép giấy: xem detect.js ----------
 function findQuad(rgba, minAreaRatio) {
-  const W = rgba.cols, H = rgba.rows, imgArea = W * H;
-  const gray = new cv.Mat(), work = new cv.Mat(), edges = new cv.Mat();
-  const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 9));
-  const k3 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
-  let best = null, bestArea = minAreaRatio * imgArea;
-
-  const consider = (contours) => {
-    for (let i = 0; i < contours.size(); i++) {
-      const c = contours.get(i);
-      const area = cv.contourArea(c);
-      if (area < bestArea * 0.8) { c.delete(); continue; }
-      const hull = new cv.Mat();
-      cv.convexHull(c, hull);
-      const peri = cv.arcLength(hull, true);
-      for (const eps of [0.02, 0.03, 0.045, 0.06]) {
-        const ap = new cv.Mat();
-        cv.approxPolyDP(hull, ap, eps * peri, true);
-        if (ap.rows === 4 && cv.isContourConvex(ap)) {
-          const q = orderQuad(matToPts(ap));
-          const a = quadArea(q);
-          if (a > bestArea) { bestArea = a; best = q; }
-          ap.delete();
-          break;
-        }
-        ap.delete();
-      }
-      hull.delete(); c.delete();
-    }
-  };
-
-  try {
-    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-    cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
-    // xóa chữ trên giấy để chỉ còn mép giấy
-    cv.morphologyEx(gray, work, cv.MORPH_CLOSE, k, new cv.Point(-1, -1), 2);
-
-    // cách 1: dò cạnh
-    for (const [lo, hi] of [[30, 90], [60, 160]]) {
-      cv.Canny(work, edges, lo, hi);
-      cv.dilate(edges, edges, k3);
-      const contours = new cv.MatVector(), hier = new cv.Mat();
-      cv.findContours(edges, contours, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
-      consider(contours);
-      contours.delete(); hier.delete();
-      if (best) break;
-    }
-    // cách 2: giấy sáng hơn nền
-    if (!best) {
-      cv.threshold(work, edges, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-      const contours = new cv.MatVector(), hier = new cv.Mat();
-      cv.findContours(edges, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-      consider(contours);
-      contours.delete(); hier.delete();
-    }
-  } finally {
-    del(gray, work, edges, k, k3);
-  }
-  // bỏ khung trùng sát viền ảnh (không phải giấy thật)
-  if (best) {
-    const m = 3;
-    const touching = best.filter(([x, y]) => x <= m || y <= m || x >= W - m || y >= H - m).length;
-    if (touching === 4 && bestArea > imgArea * 0.97) best = null;
-  }
-  return best ? best.map(([x, y]) => [x / W, y / H]) : null;
+  const r = self.QuetDetect.findQuad(cv, rgba, { minAreaRatio });
+  return r ? r.quad : null;
 }
 
 // ---------- nắn thẳng ----------
@@ -258,18 +196,47 @@ function composeIdPage(cards, idCfg) {
   return page;
 }
 
+// ---------- bộ nhớ đệm ảnh đã nắn thẳng ----------
+// Đổi bộ lọc không cần đọc lại ảnh gốc và nắn lại: lấy ngay bản đã nắn.
+const warpCache = new Map();
+const CACHE_MAX = 4;
+function cacheGet(key) {
+  const m = key && warpCache.get(key);
+  if (!m) return null;
+  warpCache.delete(key); warpCache.set(key, m); // đánh dấu vừa dùng
+  return m.clone();
+}
+function cachePut(key, mat) {
+  if (!key) return;
+  if (warpCache.has(key)) warpCache.get(key).delete();
+  warpCache.set(key, mat.clone());
+  while (warpCache.size > CACHE_MAX) {
+    const [k, v] = warpCache.entries().next().value;
+    v.delete(); warpCache.delete(k);
+  }
+}
+
+async function warpedPart(p, kind, maxSide, idCard) {
+  const key = p.key ? `${p.key}|${maxSide}` : null;
+  const hit = cacheGet(key);
+  if (hit) return hit;
+  const src = await blobToMat(p.blob, kind === 'preview' ? maxSide * 3 : 0);
+  const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
+  let m = warp(src, p.quad, maxSide, aspect);
+  src.delete();
+  let rot = p.rotation || 0;
+  if (kind === 'id' && m.rows > m.cols) rot += 90; // thẻ chụp dọc thì xoay ngang
+  m = rotate(m, rot);
+  cachePut(key, m);
+  return m;
+}
+
 // ---------- xử lý 1 trang ----------
 async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, idCard }) {
   const outs = [];
   try {
     for (const p of parts) {
-      const src = await blobToMat(p.blob);
-      const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
-      let m = warp(src, p.quad, outMaxSide, aspect);
-      src.delete();
-      let rot = p.rotation || 0;
-      if (kind === 'id' && m.rows > m.cols) rot += 90; // thẻ chụp dọc thì xoay ngang
-      m = rotate(m, rot);
+      const m = await warpedPart(p, kind, outMaxSide, idCard);
       const f = applyFilter(m, filter);
       m.delete();
       outs.push(f);
@@ -291,8 +258,8 @@ async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, id
 }
 
 async function previews({ part, kind, filters, maxSide, idCard }) {
-  // ảnh nhỏ cho thanh bộ lọc
-  const src = await blobToMat(part.blob, maxSide * 3);
+  // ảnh xem trước của 4 bộ lọc, dùng cho thanh bộ lọc và để đổi bộ lọc tức thì
+  const src = await blobToMat(part.blob, maxSide * 2.5);
   const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
   let m = warp(src, part.quad, maxSide, aspect);
   src.delete();
@@ -302,7 +269,7 @@ async function previews({ part, kind, filters, maxSide, idCard }) {
   const out = {};
   for (const f of filters) {
     const r = applyFilter(m, f);
-    out[f] = await matToBlob(r, 0.8);
+    out[f] = await matToBlob(r, 0.82);
     r.delete();
   }
   m.delete();

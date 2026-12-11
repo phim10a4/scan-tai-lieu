@@ -27,23 +27,31 @@ const processing = new Set();
 const listeners = new Set();
 const notify = (id) => listeners.forEach((fn) => fn(id));
 
+const queued = new Map(); // số lần đang chờ xử lý của mỗi trang
+
 function reprocess(pageId) {
   processing.add(pageId);
+  queued.set(pageId, (queued.get(pageId) || 0) + 1);
   notify(pageId);
   queue = queue.then(async () => {
+    const left = queued.get(pageId) - 1;
+    queued.set(pageId, left);
+    // bấm đổi liên tục: bỏ qua lượt cũ, chỉ xử lý lượt mới nhất
+    if (left > 0) return;
+    queued.delete(pageId);
     const page = await db.getPage(pageId);
-    if (!page) { processing.delete(pageId); return; }
+    if (!page) { processing.delete(pageId); notify(pageId); return; }
     const v = page.v;
     try {
       const r = await engine.process(page);
       const latest = await db.getPage(pageId);
-      if (!latest) { processing.delete(pageId); return; }
+      if (!latest) { processing.delete(pageId); notify(pageId); return; }
       Object.assign(latest, { out: r.blob, thumb: r.thumb, w: r.w, h: r.h, doneV: v });
       await db.putPage(latest);
-      if (latest.v === v) processing.delete(pageId);
+      if (latest.v === v && !queued.has(pageId)) processing.delete(pageId);
     } catch (e) {
       console.error(e);
-      processing.delete(pageId);
+      if (!queued.has(pageId)) processing.delete(pageId);
       toast('Không xử lý được một trang ảnh');
     }
     notify(pageId);
@@ -871,7 +879,7 @@ async function editScreen(el, params) {
   const title = $('.bar-title', el);
 
   function slideHTML(p) {
-    return `<div class="slide" data-id="${p.id}"><div class="slide-inner"><img alt=""><div class="slide-busy"><div class="spinner"></div></div></div></div>`;
+    return `<div class="slide" data-id="${p.id}"><div class="slide-inner"><img alt=""><div class="slide-busy"><div class="spinner"></div></div><div class="slide-refine"><span class="spinner xs light"></span>Đang làm nét</div></div></div>`;
   }
   function renderSlides() {
     car.innerHTML = pages.map(slideHTML).join('');
@@ -881,11 +889,29 @@ async function editScreen(el, params) {
     const s = car.querySelector(`.slide[data-id="${p.id}"]`);
     if (!s) return;
     const img = s.querySelector('img');
-    if (p.out && img.dataset.v !== String(p.doneV)) { img.src = objURL(p.out); img.dataset.v = p.doneV; }
-    s.classList.toggle('busy', processing.has(p.id) || !p.out);
+    const busyNow = processing.has(p.id) || !p.out;
+    // khi đang hiện ảnh xem trước của bộ lọc mới thì giữ nó tới khi có bản nét
+    if (p.out && img.dataset.v !== String(p.doneV) && !(busyNow && img.dataset.v === 'preview')) {
+      img.src = objURL(p.out); img.dataset.v = p.doneV;
+    }
+    if (!busyNow && img.dataset.v === 'preview' && p.out) { img.src = objURL(p.out); img.dataset.v = p.doneV; }
+    s.classList.toggle('busy', busyNow);
+    s.classList.toggle('has-img', !!img.getAttribute('src'));
+    keepPosition();
+  }
+
+  // Giữ đúng trang đang xem: không để khung trượt tự nhảy khi ảnh vừa xử lý xong được thay vào
+  let touching = false, lastScroll = 0;
+  function keepPosition() {
+    requestAnimationFrame(() => {
+      if (touching || performance.now() - lastScroll < 300 || !car.clientWidth) return;
+      const target = index * car.clientWidth;
+      if (Math.abs(car.scrollLeft - target) > 2) car.scrollTo({ left: target, behavior: 'instant' });
+    });
   }
 
   const previewCache = new Map();
+  const previewKey = (p) => p.id + JSON.stringify(p.parts.map((x) => [x.quad, x.rotation]));
   let previewToken = 0;
   async function updatePanel() {
     const p = pages[index];
@@ -893,7 +919,7 @@ async function editScreen(el, params) {
     title.textContent = `Trang ${index + 1}/${pages.length}`;
     $$('.ftile', el).forEach((t) => { const on = t.dataset.filter === p.filter; t.classList.toggle('on', on); t.setAttribute('aria-checked', on); });
     $('.apply-all', el).hidden = pages.length < 2;
-    const key = p.id + JSON.stringify(p.parts.map((x) => [x.quad, x.rotation]));
+    const key = previewKey(p);
     const tok = ++previewToken;
     let prev = previewCache.get(key);
     if (!prev) {
@@ -909,13 +935,22 @@ async function editScreen(el, params) {
   requestAnimationFrame(() => { car.scrollLeft = index * car.clientWidth; updatePanel(); });
 
   let scrollT = 0;
+  const settle = () => {
+    if (touching) return;
+    const i = Math.round(car.scrollLeft / car.clientWidth);
+    if (i !== index && pages[i]) { index = i; updatePanel(); }
+  };
+  car.addEventListener('touchstart', () => { touching = true; }, { passive: true });
+  car.addEventListener('touchend', () => { touching = false; lastScroll = performance.now(); }, { passive: true });
+  car.addEventListener('touchcancel', () => { touching = false; }, { passive: true });
   car.addEventListener('scroll', () => {
+    lastScroll = performance.now();
     clearTimeout(scrollT);
-    scrollT = setTimeout(() => {
-      const i = Math.round(car.scrollLeft / car.clientWidth);
-      if (i !== index && pages[i]) { index = i; updatePanel(); }
-    }, 90);
+    scrollT = setTimeout(settle, 160);
   }, { passive: true });
+  car.addEventListener('scrollend', () => { clearTimeout(scrollT); settle(); });
+  const onResize = () => keepPosition();
+  window.addEventListener('resize', onResize);
 
   listeners.add(async (id) => {
     const i = pages.findIndex((p) => p.id === id);
@@ -974,8 +1009,16 @@ async function editScreen(el, params) {
     if (b.dataset.filter) {
       if (p.filter === b.dataset.filter) return;
       p.filter = b.dataset.filter;
+      $$('.ftile', el).forEach((t) => { const on = t.dataset.filter === p.filter; t.classList.toggle('on', on); t.setAttribute('aria-checked', on); });
+      // hiện ngay bản xem trước của bộ lọc mới, bản nét thay vào khi xử lý xong
+      const prev = previewCache.get(previewKey(p));
+      const slide = car.querySelector(`.slide[data-id="${p.id}"]`);
+      if (prev && prev[p.filter] && slide) {
+        const img = slide.querySelector('img');
+        img.src = objURL(prev[p.filter]); img.dataset.v = 'preview';
+        slide.classList.add('has-img');
+      }
       await savePageEdit(p);
-      updatePanel();
       return;
     }
     switch (b.dataset.act) {
@@ -1008,6 +1051,7 @@ async function editScreen(el, params) {
       case 'delete': removeCurrent(); break;
     }
   });
+  return { cleanup() { window.removeEventListener('resize', onResize); clearTimeout(scrollT); } };
 }
 
 // =============== MÀN CẮT GÓC ===============
