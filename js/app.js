@@ -1,0 +1,1358 @@
+import { CONFIG } from './config.js';
+import { db, uid } from './db.js';
+import { engine } from './engine.js';
+import { buildPdf } from './pdf.js';
+import { icon } from './icons.js';
+import { $, $$, esc, toast, hideToast, sheet, confirmBox, promptBox, busy, fmtSize, fmtDate, vibrate } from './ui.js';
+
+const app = $('#app');
+
+// =============== cài đặt người dùng ===============
+const settings = {
+  filter: CONFIG.processing.defaultFilter,
+  auto: CONFIG.autoCapture.enabledByDefault,
+  pageSize: CONFIG.defaultPageSize,
+  quality: CONFIG.defaultQuality,
+};
+async function saveSettings() { await db.setKV('settings', { ...settings }); }
+
+// =============== quản lý ảnh tạm ===============
+const urls = [];
+function objURL(blob) { const u = URL.createObjectURL(blob); urls.push(u); return u; }
+function releaseURLs() { urls.splice(0).forEach((u) => URL.revokeObjectURL(u)); }
+
+// =============== hàng đợi xử lý ảnh ===============
+let queue = Promise.resolve();
+const processing = new Set();
+const listeners = new Set();
+const notify = (id) => listeners.forEach((fn) => fn(id));
+
+function reprocess(pageId) {
+  processing.add(pageId);
+  notify(pageId);
+  queue = queue.then(async () => {
+    const page = await db.getPage(pageId);
+    if (!page) { processing.delete(pageId); return; }
+    const v = page.v;
+    try {
+      const r = await engine.process(page);
+      const latest = await db.getPage(pageId);
+      if (!latest) { processing.delete(pageId); return; }
+      Object.assign(latest, { out: r.blob, thumb: r.thumb, w: r.w, h: r.h, doneV: v });
+      await db.putPage(latest);
+      if (latest.v === v) processing.delete(pageId);
+    } catch (e) {
+      console.error(e);
+      processing.delete(pageId);
+      toast('Không xử lý được một trang ảnh');
+    }
+    notify(pageId);
+  });
+}
+
+function waitIdle(ids) {
+  return new Promise((resolve) => {
+    const check = () => {
+      if (!ids.some((id) => processing.has(id))) { listeners.delete(check); resolve(); }
+    };
+    listeners.add(check);
+    check();
+  });
+}
+
+// =============== PDF ===============
+const safeName = (s) => (s || 'Tai lieu').replace(/[\\/:*?"<>|]+/g, '-').trim().slice(0, 100) || 'Tai lieu';
+const pdfKey = (doc, pages) => JSON.stringify([pages.map((p) => `${p.id}:${p.v}`), doc.pageSize, doc.quality, doc.name]);
+
+async function makePdf(doc, onProgress) {
+  await waitIdle(doc.pageIds);
+  const pages = await db.pagesOf(doc);
+  const q = CONFIG.quality.find((x) => x.id === doc.quality) || CONFIG.quality[1];
+  const images = [];
+  for (let i = 0; i < pages.length; i++) {
+    onProgress && onProgress(i + 1, pages.length);
+    const r = await engine.scale(pages[i].out, q.maxSide, q.jpeg);
+    images.push({ bytes: new Uint8Array(await r.blob.arrayBuffer()), w: r.w, h: r.h });
+  }
+  const blob = buildPdf(images, doc.pageSize, doc.name);
+  const fresh = await db.getDoc(doc.id);
+  if (fresh) {
+    Object.assign(fresh, { pdf: blob, pdfKey: pdfKey(doc, pages), pdfSize: blob.size });
+    await db.putDoc(fresh);
+  }
+  return blob;
+}
+
+async function cachedPdf(doc) {
+  const pages = await db.pagesOf(doc);
+  if (doc.pdf && doc.pdfKey === pdfKey(doc, pages)) return doc.pdf;
+  return null;
+}
+
+function downloadBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${safeName(name)}.pdf`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+}
+
+const canShareFiles = (() => {
+  try {
+    return !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.pdf', { type: 'application/pdf' })] }));
+  } catch { return false; }
+})();
+
+async function shareBlob(blob, name) {
+  const file = new File([blob], `${safeName(name)}.pdf`, { type: 'application/pdf' });
+  if (canShareFiles) {
+    try {
+      await navigator.share({ files: [file], title: name });
+      return;
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      if (e.name === 'NotAllowedError') {
+        // trình duyệt đòi một lần bấm mới sau khi tạo file xong
+        const ok = await confirmBox({ title: 'PDF đã sẵn sàng', message: `${safeName(name)}.pdf · ${fmtSize(blob.size)}`, ok: 'Gửi' });
+        if (ok) { try { await navigator.share({ files: [file], title: name }); } catch { /* người dùng đóng */ } }
+        return;
+      }
+    }
+  }
+  downloadBlob(blob, name);
+  toast('Đã tải PDF về máy');
+}
+
+async function getPdfWithBusy(doc) {
+  const cached = await cachedPdf(doc);
+  if (cached) return cached;
+  busy.show('Đang tạo PDF…');
+  try {
+    return await makePdf(doc, (i, n) => busy.show(`Đang tạo PDF · trang ${i}/${n}`));
+  } finally { busy.hide(); }
+}
+
+// =============== tài liệu ===============
+function defaultName() {
+  const d = new Date(); const p = (n) => String(n).padStart(2, '0');
+  return `Tài liệu ${p(d.getDate())}-${p(d.getMonth() + 1)}-${d.getFullYear()} ${p(d.getHours())}.${p(d.getMinutes())}`;
+}
+
+async function createDoc() {
+  const doc = {
+    id: uid(), name: defaultName(), category: null,
+    pageSize: settings.pageSize, quality: settings.quality,
+    pageIds: [], createdAt: Date.now(), updatedAt: Date.now(), draft: true,
+  };
+  await db.putDoc(doc);
+  return doc;
+}
+
+async function touchDoc(doc) { doc.updatedAt = Date.now(); await db.putDoc(doc); }
+
+async function deleteDocFlow(doc) {
+  const ok = await confirmBox({ title: 'Xóa tài liệu?', message: `"${doc.name}" sẽ bị xóa khỏi máy.`, ok: 'Xóa', danger: true });
+  if (!ok) return false;
+  await db.deleteDoc(doc.id);
+  toast('Đã xóa tài liệu');
+  return true;
+}
+
+// =============== chọn ảnh từ thư viện ===============
+function pickImages() {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = 'image/*'; input.multiple = true;
+    input.onchange = () => resolve([...input.files]);
+    input.click();
+  });
+}
+
+async function fileToPart(file) {
+  const { blob } = await engine.scale(file, CONFIG.processing.originalMaxSide, 0.92);
+  const quad = (await engine.detectBlob(blob)) || engine.FULL;
+  return { blob, quad, rotation: 0 };
+}
+
+// =============== phiên chụp ===============
+// session: { docId, isNewDoc, mode: 'scan'|'retake', idMode, idFront, added: [], retakePageId }
+let session = null;
+
+async function addPart(part) {
+  const s = session;
+  if (s.mode === 'retake') {
+    const page = await db.getPage(s.retakePageId);
+    if (page.kind === 'id') {
+      if (!s.idFront) { s.idFront = part; return { needBack: true }; }
+      page.parts = [s.idFront, part]; s.idFront = null;
+    } else {
+      page.parts = [part];
+    }
+    page.v++;
+    await db.putPage(page);
+    reprocess(page.id);
+    return { retakeDone: true };
+  }
+  if (s.idMode && !s.idFront) { s.idFront = part; return { needBack: true }; }
+  const parts = s.idMode ? [s.idFront, part] : [part];
+  s.idFront = null;
+  return { page: await savePage(parts, s.idMode ? 'id' : 'page') };
+}
+
+async function savePage(parts, kind) {
+  const s = session;
+  let doc = s.docId ? await db.getDoc(s.docId) : null;
+  if (!doc) { doc = await createDoc(); s.docId = doc.id; s.isNewDoc = true; }
+  const page = {
+    id: uid(), docId: doc.id, kind, parts, filter: settings.filter,
+    v: 1, createdAt: Date.now(),
+  };
+  await db.putPage(page);
+  doc.pageIds.push(page.id);
+  await touchDoc(doc);
+  s.added.push(page.id);
+  reprocess(page.id);
+  return page;
+}
+
+async function finishSession({ replace = true } = {}) {
+  const s = session;
+  if (s.idFront) {
+    // chỉ chụp 1 mặt: vẫn giữ lại
+    const front = s.idFront; s.idFront = null;
+    await savePage([front], 'id');
+  }
+  const doc = await db.getDoc(s.docId);
+  if (!doc) { session = null; history.back(); return; }
+  doc.draft = false;
+  await touchDoc(doc);
+  const index = Math.max(0, doc.pageIds.indexOf(s.added[0]));
+  const from = s.from;
+  session = null;
+  if (from === 'export') {
+    history.back();
+  } else {
+    go('edit', { docId: doc.id, index }, { replace });
+  }
+}
+
+async function discardSession() {
+  const s = session;
+  if (!s) return;
+  const doc = s.docId ? await db.getDoc(s.docId) : null;
+  if (doc) {
+    if (s.isNewDoc) {
+      await db.deleteDoc(doc.id);
+    } else {
+      doc.pageIds = doc.pageIds.filter((id) => !s.added.includes(id));
+      await db.putDoc(doc);
+      for (const id of s.added) await db.deletePage(id);
+    }
+  }
+  session = null;
+}
+
+async function importIntoNewDoc() {
+  const files = await pickImages();
+  if (!files.length) return;
+  session = { docId: null, isNewDoc: true, mode: 'scan', idMode: false, idFront: null, added: [] };
+  busy.show('Đang nhập ảnh…');
+  try {
+    for (let i = 0; i < files.length; i++) {
+      busy.show(`Đang nhập ảnh ${i + 1}/${files.length}`);
+      await addPart(await fileToPart(files[i]));
+    }
+  } catch (e) {
+    console.error(e);
+    toast('Có ảnh không đọc được');
+  } finally { busy.hide(); }
+  if (!session.added.length) { session = null; return; }
+  await finishSession({ replace: false });
+}
+
+function startScan(opts = {}) {
+  session = { docId: null, isNewDoc: false, mode: 'scan', idMode: false, idFront: null, added: [], ...opts };
+  go('camera');
+}
+
+// =============== điều hướng ===============
+let current = null;
+
+function go(name, params = {}, { replace = false } = {}) {
+  const st = { name, params };
+  if (replace) history.replaceState(st, ''); else history.pushState(st, '');
+  show(st);
+}
+
+async function show(st) {
+  if (current && current.guard) {
+    const leave = await current.guard();
+    if (!leave) { history.pushState(current.state, ''); return; }
+  }
+  if (current && current.cleanup) { try { current.cleanup(); } catch (e) { console.error(e); } }
+  listeners.clear();
+  releaseURLs();
+  const name = screens[st.name] ? st.name : 'home';
+  const el = document.createElement('section');
+  el.className = `screen scr-${name}`;
+  app.replaceChildren(el);
+  current = { name, state: st };
+  const ctx = current;
+  const res = await screens[name](el, st.params || {}, ctx);
+  if (res && typeof res === 'object') Object.assign(ctx, res);
+}
+
+window.addEventListener('popstate', (e) => show(e.state || { name: 'home', params: {} }));
+
+// =============== MÀN 1: TRANG CHÍNH ===============
+const view = { query: '', cat: 'all' };
+
+async function homeScreen(el) {
+  el.innerHTML = `
+    <header class="appbar">
+      <div class="brand"><span class="brand-mark">${icon('doc', 20)}</span><span>Quét<b>PDF</b></span></div>
+      <button class="icon-btn" data-act="settings" aria-label="Cài đặt" title="Cài đặt">${icon('settings')}</button>
+    </header>
+    <div class="home-tools">
+      <label class="search">${icon('search', 20)}<input type="search" placeholder="Tìm tài liệu" value="${esc(view.query)}" aria-label="Tìm tài liệu"></label>
+      <div class="chips" role="tablist">
+        ${['all', ...CONFIG.categories].map((c) => `<button class="chip${view.cat === c ? ' on' : ''}" data-cat="${esc(c)}" role="tab">${c === 'all' ? 'Tất cả' : esc(c)}</button>`).join('')}
+      </div>
+    </div>
+    <main class="doc-list" aria-live="polite"></main>
+    <footer class="bottom-bar">
+      <button class="btn secondary" data-act="import">Từ thư viện</button>
+      <button class="btn primary grow" data-act="scan">Quét tài liệu</button>
+    </footer>`;
+
+  const list = $('.doc-list', el);
+  let docs = await db.allDocs();
+
+  async function renderList() {
+    const q = view.query.trim().toLowerCase();
+    const shown = docs.filter((d) => (view.cat === 'all' || d.category === view.cat) && (!q || d.name.toLowerCase().includes(q)));
+    if (!docs.length) {
+      list.innerHTML = `<div class="empty">
+        <div class="empty-art">${emptyArt()}</div>
+        <h2>Chưa có tài liệu nào</h2>
+        <p>Bấm <b>Quét tài liệu</b> để chụp trang đầu tiên. Ảnh được tự cắt, nắn thẳng và làm trắng nền.</p>
+      </div>`;
+      return;
+    }
+    if (!shown.length) {
+      list.innerHTML = `<div class="empty small"><h2>Không tìm thấy</h2><p>Thử từ khóa hoặc nhóm khác.</p></div>`;
+      return;
+    }
+    list.innerHTML = `<div class="list-head">${shown.length} tài liệu</div>` + shown.map((d) => `
+      <div class="doc-row" data-id="${d.id}">
+        <button class="doc-open" data-act="open">
+          <span class="doc-thumb"><img alt="" data-thumb="${d.pageIds[0] || ''}"></span>
+          <span class="doc-text">
+            <span class="doc-name">${esc(d.name)}</span>
+            <span class="doc-meta">${d.pageIds.length} trang${d.pdfSize ? ` · ${fmtSize(d.pdfSize)}` : ''} · ${fmtDate(d.updatedAt)}</span>
+            ${d.category ? `<span class="tag">${esc(d.category)}</span>` : ''}
+          </span>
+        </button>
+        <button class="icon-btn" data-act="more" aria-label="Thêm thao tác" title="Thêm thao tác">${icon('more')}</button>
+      </div>`).join('');
+    for (const img of $$('img[data-thumb]', list)) {
+      const p = img.dataset.thumb && await db.getPage(img.dataset.thumb);
+      if (p && p.thumb) img.src = objURL(p.thumb);
+    }
+  }
+  await renderList();
+
+  $('.search input', el).addEventListener('input', (e) => { view.query = e.target.value; renderList(); });
+  $$('.chip', el).forEach((c) => c.addEventListener('click', () => {
+    view.cat = c.dataset.cat;
+    $$('.chip', el).forEach((x) => x.classList.toggle('on', x === c));
+    renderList();
+  }));
+
+  el.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    const row = btn.closest('.doc-row');
+    const doc = row && docs.find((d) => d.id === row.dataset.id);
+    if (act === 'scan') startScan();
+    else if (act === 'import') importIntoNewDoc();
+    else if (act === 'settings') openSettings();
+    else if (act === 'open' && doc) go('export', { docId: doc.id });
+    else if (act === 'more' && doc) {
+      const choice = await sheet({
+        title: doc.name,
+        items: [
+          { label: 'Gửi', value: 'share' },
+          { label: 'Tải về máy', value: 'download' },
+          { label: 'Đổi tên', value: 'rename' },
+          { label: 'Xóa', value: 'delete', danger: true },
+        ],
+      });
+      if (choice === 'share') {
+        const cached = await cachedPdf(doc);
+        if (cached) shareBlob(cached, doc.name);
+        else {
+          const blob = await getPdfWithBusy(doc);
+          const ok = await confirmBox({ title: 'PDF đã sẵn sàng', message: `${safeName(doc.name)}.pdf · ${fmtSize(blob.size)}`, ok: 'Gửi' });
+          if (ok) shareBlob(blob, doc.name);
+          docs = await db.allDocs(); renderList();
+        }
+      } else if (choice === 'download') {
+        const blob = await getPdfWithBusy(doc);
+        downloadBlob(blob, doc.name);
+        toast('Đã tải PDF về máy');
+        docs = await db.allDocs(); renderList();
+      } else if (choice === 'rename') {
+        const name = await promptBox({ title: 'Đổi tên tài liệu', value: doc.name });
+        if (name) { doc.name = name; await touchDoc(doc); docs = await db.allDocs(); renderList(); }
+      } else if (choice === 'delete') {
+        if (await deleteDocFlow(doc)) { docs = await db.allDocs(); renderList(); }
+      }
+    }
+  });
+}
+
+function emptyArt() {
+  return `<svg width="148" height="120" viewBox="0 0 148 120" fill="none" aria-hidden="true">
+    <rect x="34" y="10" width="80" height="100" rx="8" fill="#fff" stroke="#D5DBE6" stroke-width="2"/>
+    <rect x="48" y="28" width="52" height="5" rx="2.5" fill="#E3E8F0"/>
+    <rect x="48" y="42" width="40" height="5" rx="2.5" fill="#E3E8F0"/>
+    <rect x="48" y="56" width="52" height="5" rx="2.5" fill="#E3E8F0"/>
+    <rect x="48" y="70" width="30" height="5" rx="2.5" fill="#E3E8F0"/>
+    <path d="M22 30V18a6 6 0 016-6h12M126 30V18a6 6 0 00-6-6h-12M22 90v12a6 6 0 006 6h12M126 90v12a6 6 0 01-6 6h-12" stroke="var(--primary)" stroke-width="3" stroke-linecap="round"/>
+    <rect x="26" y="62" width="96" height="3" rx="1.5" fill="var(--primary)" opacity=".55"/>
+  </svg>`;
+}
+
+// =============== CÀI ĐẶT ===============
+let installPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; });
+
+async function openSettings() {
+  const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : null;
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const seg = (key, opts) => `<div class="seg" data-key="${key}">${opts.map((o) => `<button class="${settings[key] === o.id ? 'on' : ''}" data-v="${o.id}">${esc(o.label)}</button>`).join('')}</div>`;
+
+  hideToast();
+  const wrap = document.createElement('div');
+  wrap.className = 'overlay ov-sheet';
+  wrap.innerHTML = `<div class="scrim"></div>
+    <div class="sheet settings" role="dialog" aria-modal="true" aria-label="Cài đặt">
+      <div class="grabber"></div>
+      <div class="sheet-head"><h3>Cài đặt</h3><button class="icon-btn" data-close aria-label="Đóng">${icon('close')}</button></div>
+      <div class="set-group">
+        <div class="set-label">Bộ lọc mặc định</div>${seg('filter', CONFIG.filters)}
+      </div>
+      <div class="set-group">
+        <div class="set-label">Khổ giấy mặc định</div>${seg('pageSize', CONFIG.pageSizes)}
+      </div>
+      <div class="set-group">
+        <div class="set-label">Dung lượng mặc định</div>${seg('quality', CONFIG.quality)}
+      </div>
+      <label class="set-row">
+        <span><b>Tự chụp khi giữ yên</b><small>Máy tự bấm chụp khi đã thấy rõ tờ giấy</small></span>
+        <span class="switch"><input type="checkbox" ${settings.auto ? 'checked' : ''} data-key="auto"><i></i></span>
+      </label>
+      ${!standalone ? `<div class="set-row col">
+        <span><b>Cài lên màn hình chính</b><small>${installPrompt ? 'Mở nhanh như một app, dùng được khi không có mạng' : isIOS ? 'Trong Safari, bấm nút Chia sẻ rồi chọn "Thêm vào MH chính"' : 'Mở menu trình duyệt rồi chọn "Cài đặt ứng dụng" hoặc "Thêm vào màn hình chính"'}</small></span>
+        ${installPrompt ? '<button class="btn secondary sm" data-install>Cài đặt</button>' : ''}
+      </div>` : ''}
+      <div class="set-foot">
+        ${est ? `Đã dùng ${fmtSize(est.usage)} bộ nhớ trên máy · ` : ''}Phiên bản ${CONFIG.version}<br>
+        Tài liệu chỉ lưu trên máy này, không gửi lên mạng.
+      </div>
+    </div>`;
+  document.body.appendChild(wrap);
+  requestAnimationFrame(() => wrap.classList.add('open'));
+  const close = () => { wrap.classList.remove('open'); setTimeout(() => wrap.remove(), 220); };
+  wrap.querySelector('.scrim').onclick = close;
+  wrap.querySelector('[data-close]').onclick = close;
+  $$('.seg', wrap).forEach((sg) => sg.addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    settings[sg.dataset.key] = b.dataset.v;
+    $$('button', sg).forEach((x) => x.classList.toggle('on', x === b));
+    saveSettings();
+  }));
+  wrap.querySelector('[data-key="auto"]').onchange = (e) => { settings.auto = e.target.checked; saveSettings(); };
+  const ib = wrap.querySelector('[data-install]');
+  if (ib) ib.onclick = async () => { installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; close(); };
+}
+
+// =============== MÀN 2: CHỤP ===============
+async function cameraScreen(el, params, ctx) {
+  if (!session) { go('home', {}, { replace: true }); return; }
+  const s = session;
+  const retake = s.mode === 'retake';
+  if (retake) {
+    const p = await db.getPage(s.retakePageId);
+    s.idMode = p && p.kind === 'id';
+  }
+  let auto = settings.auto;
+
+  el.innerHTML = `
+    <div class="cam-top">
+      <button class="icon-btn on-dark" data-act="close" aria-label="Đóng" title="Đóng">${icon('close')}</button>
+      <button class="icon-btn on-dark" data-act="torch" aria-label="Bật đèn" title="Đèn" hidden>${icon('flash')}</button>
+      <div class="grow"></div>
+      <label class="auto-toggle"><span>Tự chụp</span><span class="switch dark"><input type="checkbox" ${auto ? 'checked' : ''}><i></i></span></label>
+    </div>
+    <div class="viewport">
+      <video playsinline muted autoplay></video>
+      <canvas class="cam-overlay"></canvas>
+      <div class="hint"><span class="hint-dot"></span><span class="hint-text">Đang mở camera…</span><span class="hint-bar"><i></i></span></div>
+      <div class="cam-flash"></div>
+      <div class="cam-error" hidden></div>
+    </div>
+    <div class="cam-modes" ${retake ? 'hidden' : ''}>
+      <div class="seg dark"><button data-mode="doc" class="${!s.idMode ? 'on' : ''}">Tài liệu</button><button data-mode="id" class="${s.idMode ? 'on' : ''}">CCCD 2 mặt</button></div>
+    </div>
+    <div class="cam-bottom">
+      <button class="icon-btn on-dark lg" data-act="gallery" aria-label="Chọn ảnh từ thư viện" title="Chọn ảnh từ thư viện">${icon('image', 26)}</button>
+      <button class="shutter" data-act="shutter" aria-label="Chụp"><span></span></button>
+      <button class="done" data-act="done" ${retake ? 'hidden' : ''} aria-label="Xong">
+        <span class="done-stack"><img alt=""><b class="done-count">0</b></span>
+        <span class="done-label">Xong</span>
+      </button>
+      ${retake ? '<span class="cam-spacer"></span>' : ''}
+    </div>`;
+
+  const video = $('video', el);
+  const canvas = $('.cam-overlay', el);
+  const cctx = canvas.getContext('2d');
+  const hintEl = $('.hint', el), hintText = $('.hint-text', el), hintBar = $('.hint-bar i', el);
+  const doneBtn = $('.done', el), doneImg = $('.done-stack img', el), doneCount = $('.done-count', el);
+  const small = document.createElement('canvas');
+  const sctx = small.getContext('2d', { willReadFrequently: true });
+  const tiny = document.createElement('canvas'); tiny.width = tiny.height = 24;
+  const tctx = tiny.getContext('2d', { willReadFrequently: true });
+
+  let stream = null, track = null, running = true, timer = 0, raf = 0;
+  let target = null, shown = null, alpha = 0, lastSeen = 0;
+  let anchor = null, stableSince = 0, progress = 0;
+  let armed = true, captureSig = null, lostSince = 0, lastCaptureAt = 0, capturing = false;
+  let detectBusy = false, torchOn = false;
+
+  function updateDone() {
+    const n = s.added.length;
+    doneCount.textContent = n;
+    doneBtn.classList.toggle('has', n > 0);
+    const last = s.added[n - 1];
+    if (last) db.getPage(last).then((p) => { if (p && p.thumb) doneImg.src = objURL(p.thumb); });
+  }
+  listeners.add((id) => { if (s.added.includes(id)) updateDone(); });
+  updateDone();
+
+  function setHint(text, state = '') {
+    hintText.textContent = text;
+    hintEl.dataset.state = state;
+  }
+
+  function refreshHint() {
+    if (!stream) return;
+    const side = s.idMode ? (s.idFront ? 'Mặt sau · ' : 'Mặt trước · ') : '';
+    if (!engine.isReady) return setHint(`${side}Đang khởi động bộ nhận diện…`, 'wait');
+    if (!target) return setHint(`${side}${s.idMode ? 'Đưa thẻ vào khung hình' : 'Đưa tài liệu vào khung hình'}`, '');
+    if (!armed) return setHint(`${side}Đã chụp · ${s.idMode ? 'lật thẻ' : 'đổi trang tiếp theo'}`, 'done');
+    if (auto) return setHint(`${side}Giữ yên máy…`, 'hold');
+    return setHint(`${side}Đã thấy mép giấy · bấm nút để chụp`, 'found');
+  }
+
+  // ----- camera -----
+  async function start() {
+    try {
+      const c = CONFIG.camera;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: c.idealWidth }, height: { ideal: c.idealHeight } },
+        });
+      } catch (e) {
+        if (e.name === 'OverconstrainedError') stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        else throw e;
+      }
+      if (!running) { stream.getTracks().forEach((t) => t.stop()); return; }
+      video.srcObject = stream;
+      await video.play().catch(() => {});
+      track = stream.getVideoTracks()[0];
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      if (caps.focusMode && caps.focusMode.includes('continuous')) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      if (caps.torch) $('[data-act="torch"]', el).hidden = false;
+      refreshHint();
+      engine.ready.then(refreshHint);
+      tick();
+    } catch (e) {
+      console.error(e);
+      showError(e);
+    }
+  }
+
+  function showError(e) {
+    const box = $('.cam-error', el);
+    const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+    box.hidden = false;
+    hintEl.hidden = true;
+    box.innerHTML = `<div class="cam-error-box">
+      <h3>${denied ? 'Chưa được phép dùng camera' : 'Không mở được camera'}</h3>
+      <p>${denied ? 'Vào cài đặt của trình duyệt, cho phép trang này dùng camera, rồi thử lại.' : 'Camera đang bận hoặc máy không có camera. Có thể chọn ảnh có sẵn trong thư viện.'}</p>
+      <div class="row"><button class="btn secondary dark" data-act="retry">Thử lại</button><button class="btn primary" data-act="gallery">Chọn ảnh</button></div>
+    </div>`;
+  }
+
+  // ----- dò mép liên tục -----
+  function signature() {
+    tctx.drawImage(small, 0, 0, 24, 24);
+    const d = tctx.getImageData(0, 0, 24, 24).data;
+    const out = new Uint8Array(576);
+    for (let i = 0; i < 576; i++) out[i] = (d[i * 4] + d[i * 4 + 1] * 2 + d[i * 4 + 2]) >> 2;
+    return out;
+  }
+  const sigDiff = (a, b) => { let t = 0; for (let i = 0; i < a.length; i++) t += Math.abs(a[i] - b[i]); return t / a.length; };
+  const maxDelta = (a, b) => Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0], p[1] - b[i][1])));
+
+  async function tick() {
+    if (!running) return;
+    if (engine.isReady && video.readyState >= 2 && !detectBusy && !capturing && video.videoWidth) {
+      detectBusy = true;
+      try {
+        const vw = video.videoWidth, vh = video.videoHeight;
+        const sc = CONFIG.camera.detectWidth / Math.max(vw, vh);
+        small.width = Math.round(vw * sc); small.height = Math.round(vh * sc);
+        sctx.drawImage(video, 0, 0, small.width, small.height);
+        const sig = signature();
+        const img = sctx.getImageData(0, 0, small.width, small.height);
+        const q = await engine.detect(img);
+        if (running) onDetect(q, sig);
+      } catch (e) { console.error(e); }
+      detectBusy = false;
+    }
+    timer = setTimeout(tick, CONFIG.camera.detectIntervalMs);
+  }
+
+  function onDetect(q, sig) {
+    const now = performance.now();
+    const A = CONFIG.autoCapture;
+    if (q) { target = q; lastSeen = now; lostSince = 0; } else {
+      if (!lostSince) lostSince = now;
+      if (now - lastSeen > 350) target = null;
+    }
+    if (!armed) {
+      const changed = captureSig && sigDiff(sig, captureSig) > 16;
+      const lostLong = lostSince && now - lostSince > 600;
+      if ((changed || lostLong) && now - lastCaptureAt > 900) armed = true;
+    }
+    if (auto && armed && target && !capturing) {
+      if (anchor && maxDelta(target, anchor) < A.stableTolerance) {
+        progress = Math.min(1, (now - stableSince) / A.holdMs);
+      } else {
+        anchor = target; stableSince = now; progress = 0;
+      }
+      if (progress >= 1) { capture(sig); }
+    } else {
+      anchor = null; progress = 0;
+    }
+    hintBar.style.transform = `scaleX(${progress})`;
+    refreshHint();
+  }
+
+  // ----- vẽ khung xanh -----
+  function draw() {
+    if (!running) return;
+    raf = requestAnimationFrame(draw);
+    const dpr = window.devicePixelRatio || 1;
+    const cw = canvas.clientWidth, ch = canvas.clientHeight;
+    if (canvas.width !== Math.round(cw * dpr)) { canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr); }
+    cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cctx.clearRect(0, 0, cw, ch);
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw) return;
+    const k = CONFIG.camera.smoothing;
+    if (target) {
+      shown = shown ? shown.map((p, i) => [p[0] + (target[i][0] - p[0]) * k, p[1] + (target[i][1] - p[1]) * k]) : target.map((p) => [...p]);
+      alpha = Math.min(1, alpha + 0.15);
+    } else {
+      alpha = Math.max(0, alpha - 0.08);
+    }
+    if (!shown || alpha <= 0) return;
+    // video dùng object-fit: cover
+    const sc = Math.max(cw / vw, ch / vh);
+    const ox = (cw - vw * sc) / 2, oy = (ch - vh * sc) / 2;
+    const pts = shown.map(([x, y]) => [ox + x * vw * sc, oy + y * vh * sc]);
+    cctx.globalAlpha = alpha;
+    cctx.beginPath();
+    pts.forEach(([x, y], i) => (i ? cctx.lineTo(x, y) : cctx.moveTo(x, y)));
+    cctx.closePath();
+    cctx.fillStyle = `rgba(34,197,94,${0.1 + 0.22 * progress})`;
+    cctx.fill();
+    cctx.lineWidth = 3;
+    cctx.lineJoin = 'round';
+    cctx.strokeStyle = armed ? '#22C55E' : 'rgba(255,255,255,.85)';
+    cctx.stroke();
+    cctx.fillStyle = '#fff';
+    for (const [x, y] of pts) { cctx.beginPath(); cctx.arc(x, y, 5, 0, Math.PI * 2); cctx.fill(); }
+    cctx.globalAlpha = 1;
+  }
+
+  // ----- chụp -----
+  async function capture(sig) {
+    if (capturing || !video.videoWidth) return;
+    capturing = true;
+    const flash = $('.cam-flash', el);
+    flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
+    vibrate(25);
+    try {
+      const vw = video.videoWidth, vh = video.videoHeight;
+      const sc = Math.min(1, CONFIG.processing.originalMaxSide / Math.max(vw, vh));
+      const c = document.createElement('canvas');
+      c.width = Math.round(vw * sc); c.height = Math.round(vh * sc);
+      c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
+      const recent = target && performance.now() - lastSeen < 400;
+      const quad = recent ? target.map((p) => [...p]) : ((await engine.detectBlob(blob)) || engine.FULL);
+      armed = false; captureSig = sig || signature(); lastCaptureAt = performance.now();
+      anchor = null; progress = 0; hintBar.style.transform = 'scaleX(0)';
+      const res = await addPart({ blob, quad, rotation: 0 });
+      if (res.needBack) { toast('Đã chụp mặt trước · lật thẻ để chụp mặt sau'); }
+      if (res.retakeDone) { finishRetake(); return; }
+      refreshHint();
+    } catch (e) {
+      console.error(e);
+      toast('Chụp không thành công, thử lại');
+    } finally {
+      capturing = false;
+    }
+  }
+
+  function finishRetake() {
+    session = null;
+    ctx.guard = null;
+    history.back();
+  }
+
+  async function importFromGallery() {
+    const files = await pickImages();
+    if (!files.length) return;
+    busy.show('Đang nhập ảnh…');
+    try {
+      for (let i = 0; i < files.length; i++) {
+        busy.show(`Đang nhập ảnh ${i + 1}/${files.length}`);
+        const res = await addPart(await fileToPart(files[i]));
+        if (res.retakeDone) { busy.hide(); finishRetake(); return; }
+      }
+    } catch (e) { console.error(e); toast('Có ảnh không đọc được'); } finally { busy.hide(); }
+    refreshHint();
+  }
+
+  async function askLeave() {
+    if (!session || session !== s) return true;
+    const n = s.added.length + (s.idFront ? 1 : 0);
+    if (!n || retake) { session = null; return true; }
+    const choice = await sheet({
+      title: `Bạn đã chụp ${s.added.length} trang`,
+      items: [
+        { label: 'Lưu các trang đã chụp', value: 'keep' },
+        { label: 'Bỏ các trang đã chụp', value: 'discard', danger: true },
+      ],
+    });
+    if (choice === 'keep') { ctx.guard = null; await finishSession({ replace: true }); return false; }
+    if (choice === 'discard') { await discardSession(); return true; }
+    return false;
+  }
+
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-act],[data-mode]');
+    if (!b) return;
+    if (b.dataset.mode) {
+      const idMode = b.dataset.mode === 'id';
+      if (s.idFront && !idMode) s.idFront = null;
+      s.idMode = idMode;
+      $$('[data-mode]', el).forEach((x) => x.classList.toggle('on', x === b));
+      refreshHint();
+      return;
+    }
+    const act = b.dataset.act;
+    if (act === 'shutter') capture();
+    else if (act === 'done') {
+      if (!s.added.length && !s.idFront) { toast('Chưa chụp trang nào'); return; }
+      ctx.guard = null;
+      finishSession();
+    } else if (act === 'close') history.back();
+    else if (act === 'gallery') importFromGallery();
+    else if (act === 'retry') { $('.cam-error', el).hidden = true; hintEl.hidden = false; start(); }
+    else if (act === 'torch' && track) {
+      torchOn = !torchOn;
+      track.applyConstraints({ advanced: [{ torch: torchOn }] }).catch(() => {});
+      b.classList.toggle('on', torchOn);
+    }
+  });
+  $('.auto-toggle input', el).addEventListener('change', (e) => { auto = e.target.checked; settings.auto = auto; saveSettings(); refreshHint(); });
+
+  start();
+  draw();
+
+  return {
+    guard: askLeave,
+    cleanup() {
+      running = false;
+      clearTimeout(timer); cancelAnimationFrame(raf);
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+    },
+  };
+}
+
+// =============== MÀN 3: CHỈNH TRANG ===============
+async function editScreen(el, params) {
+  const doc = await db.getDoc(params.docId);
+  if (!doc || !doc.pageIds.length) { go('home', {}, { replace: true }); return; }
+  let pages = await db.pagesOf(doc);
+  let index = Math.min(params.index || 0, pages.length - 1);
+  const fromExport = params.from === 'export';
+
+  el.innerHTML = `
+    <header class="bar dark">
+      <button class="icon-btn on-dark" data-act="back" aria-label="Quay lại" title="Quay lại">${icon('back')}</button>
+      <h1 class="bar-title"></h1>
+      <button class="text-btn accent" data-act="next">${fromExport ? 'Xong' : 'Tiếp tục'}</button>
+    </header>
+    <div class="carousel" tabindex="0" aria-label="Các trang"></div>
+    <div class="edit-panel">
+      <div class="filters" role="radiogroup" aria-label="Bộ lọc">
+        ${CONFIG.filters.map((f) => `<button class="ftile" data-filter="${f.id}" role="radio"><span class="fimg"><img alt=""></span><span class="flabel">${esc(f.label)}</span></button>`).join('')}
+      </div>
+      <button class="text-btn small apply-all" data-act="applyAll">Áp dụng bộ lọc này cho tất cả trang</button>
+      <div class="toolbar">
+        <button class="icon-btn on-dark" data-act="crop" aria-label="Cắt góc" title="Cắt góc">${icon('crop')}</button>
+        <button class="icon-btn on-dark" data-act="rotate" aria-label="Xoay" title="Xoay">${icon('rotate')}</button>
+        <button class="icon-btn on-dark" data-act="retake" aria-label="Chụp lại" title="Chụp lại">${icon('retake')}</button>
+        <button class="icon-btn on-dark" data-act="delete" aria-label="Xóa trang" title="Xóa trang">${icon('trash')}</button>
+      </div>
+    </div>`;
+
+  const car = $('.carousel', el);
+  const title = $('.bar-title', el);
+
+  function slideHTML(p) {
+    return `<div class="slide" data-id="${p.id}"><div class="slide-inner"><img alt=""><div class="slide-busy"><div class="spinner"></div></div></div></div>`;
+  }
+  function renderSlides() {
+    car.innerHTML = pages.map(slideHTML).join('');
+    pages.forEach(updateSlide);
+  }
+  function updateSlide(p) {
+    const s = car.querySelector(`.slide[data-id="${p.id}"]`);
+    if (!s) return;
+    const img = s.querySelector('img');
+    if (p.out && img.dataset.v !== String(p.doneV)) { img.src = objURL(p.out); img.dataset.v = p.doneV; }
+    s.classList.toggle('busy', processing.has(p.id) || !p.out);
+  }
+
+  const previewCache = new Map();
+  let previewToken = 0;
+  async function updatePanel() {
+    const p = pages[index];
+    if (!p) return;
+    title.textContent = `Trang ${index + 1}/${pages.length}`;
+    $$('.ftile', el).forEach((t) => { const on = t.dataset.filter === p.filter; t.classList.toggle('on', on); t.setAttribute('aria-checked', on); });
+    $('.apply-all', el).hidden = pages.length < 2;
+    const key = p.id + JSON.stringify(p.parts.map((x) => [x.quad, x.rotation]));
+    const tok = ++previewToken;
+    let prev = previewCache.get(key);
+    if (!prev) {
+      $$('.fimg img', el).forEach((i) => i.removeAttribute('src'));
+      try { prev = await engine.previews(p); } catch { return; }
+      previewCache.set(key, prev);
+    }
+    if (tok !== previewToken) return;
+    $$('.ftile', el).forEach((t) => { const b = prev[t.dataset.filter]; if (b) t.querySelector('img').src = objURL(b); });
+  }
+
+  renderSlides();
+  requestAnimationFrame(() => { car.scrollLeft = index * car.clientWidth; updatePanel(); });
+
+  let scrollT = 0;
+  car.addEventListener('scroll', () => {
+    clearTimeout(scrollT);
+    scrollT = setTimeout(() => {
+      const i = Math.round(car.scrollLeft / car.clientWidth);
+      if (i !== index && pages[i]) { index = i; updatePanel(); }
+    }, 90);
+  }, { passive: true });
+
+  listeners.add(async (id) => {
+    const i = pages.findIndex((p) => p.id === id);
+    if (i < 0) return;
+    const fresh = await db.getPage(id);
+    if (!fresh) return;
+    pages[i] = fresh;
+    updateSlide(fresh);
+  });
+
+  async function savePageEdit(p) {
+    p.v++;
+    await db.putPage(p);
+    await touchDoc(doc);
+    reprocess(p.id);
+  }
+
+  async function removeCurrent() {
+    const p = pages[index];
+    if (pages.length === 1) {
+      const ok = await confirmBox({ title: 'Xóa trang cuối cùng?', message: 'Tài liệu chỉ còn trang này nên sẽ bị xóa luôn.', ok: 'Xóa', danger: true });
+      if (!ok) return;
+      await db.deleteDoc(doc.id);
+      toast('Đã xóa tài liệu');
+      go('home', {}, { replace: true });
+      return;
+    }
+    const pos = doc.pageIds.indexOf(p.id);
+    doc.pageIds.splice(pos, 1);
+    await touchDoc(doc);
+    pages.splice(index, 1);
+    index = Math.min(index, pages.length - 1);
+    renderSlides();
+    car.scrollLeft = index * car.clientWidth;
+    updatePanel();
+    toast('Đã xóa trang', {
+      action: 'Hoàn tác',
+      async onAction() {
+        const d = await db.getDoc(doc.id);
+        if (!d) return;
+        d.pageIds.splice(pos, 0, p.id); await touchDoc(d);
+        doc.pageIds = d.pageIds;
+        if (current && current.name === 'edit') { pages.splice(pos, 0, p); index = pos; renderSlides(); car.scrollLeft = index * car.clientWidth; updatePanel(); }
+      },
+      async onClose() {
+        const d = await db.getDoc(doc.id);
+        if (d && !d.pageIds.includes(p.id)) await db.deletePage(p.id);
+      },
+    });
+  }
+
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-act],[data-filter]');
+    if (!b) return;
+    const p = pages[index];
+    if (b.dataset.filter) {
+      if (p.filter === b.dataset.filter) return;
+      p.filter = b.dataset.filter;
+      await savePageEdit(p);
+      updatePanel();
+      return;
+    }
+    switch (b.dataset.act) {
+      case 'back': history.back(); break;
+      case 'next':
+        if (fromExport) history.back(); else go('export', { docId: doc.id });
+        break;
+      case 'applyAll': {
+        const f = p.filter;
+        for (const q of pages) if (q.filter !== f) { q.filter = f; await savePageEdit(q); }
+        toast(`Đã áp dụng cho ${pages.length} trang`);
+        break;
+      }
+      case 'rotate':
+        if (p.kind === 'id') {
+          const side = await sheet({ title: 'Xoay mặt nào?', items: [{ label: 'Xoay mặt trước', value: 0 }, ...(p.parts[1] ? [{ label: 'Xoay mặt sau', value: 1 }] : [])] });
+          if (side == null) return;
+          p.parts[side].rotation = ((p.parts[side].rotation || 0) + 180) % 360;
+        } else {
+          p.parts[0].rotation = ((p.parts[0].rotation || 0) + 90) % 360;
+        }
+        await savePageEdit(p);
+        updatePanel();
+        break;
+      case 'crop': go('crop', { pageId: p.id }); break;
+      case 'retake':
+        session = { docId: doc.id, mode: 'retake', retakePageId: p.id, idMode: p.kind === 'id', idFront: null, added: [] };
+        go('camera');
+        break;
+      case 'delete': removeCurrent(); break;
+    }
+  });
+}
+
+// =============== MÀN CẮT GÓC ===============
+async function cropScreen(el, params) {
+  const page = await db.getPage(params.pageId);
+  if (!page) { history.back(); return; }
+  const quads = page.parts.map((p) => p.quad.map((q) => [...q]));
+  let part = 0;
+  let bmp = null;
+  const isId = page.kind === 'id' && page.parts.length > 1;
+
+  el.innerHTML = `
+    <header class="bar dark">
+      <button class="text-btn" data-act="cancel">Hủy</button>
+      <h1 class="bar-title">Cắt góc</h1>
+      <button class="text-btn accent" data-act="apply">Áp dụng</button>
+    </header>
+    ${isId ? '<div class="crop-seg"><div class="seg dark"><button class="on" data-part="0">Mặt trước</button><button data-part="1">Mặt sau</button></div></div>' : ''}
+    <div class="crop-stage"><canvas></canvas><canvas class="loupe" width="240" height="240"></canvas></div>
+    <div class="crop-tools">
+      <button class="btn secondary dark" data-act="auto">Tự nhận mép</button>
+      <button class="btn secondary dark" data-act="full">Lấy cả ảnh</button>
+    </div>`;
+
+  const stage = $('.crop-stage', el);
+  const cv = $('canvas', stage);
+  const g = cv.getContext('2d');
+  const loupe = $('.loupe', el);
+  const lg = loupe.getContext('2d');
+  let box = null; // vùng vẽ ảnh
+  let drag = -1;
+
+  async function loadPart() {
+    if (bmp) bmp.close();
+    bmp = await createImageBitmap(page.parts[part].blob);
+    layout();
+  }
+
+  function layout() {
+    const dpr = window.devicePixelRatio || 1;
+    const W = stage.clientWidth, H = stage.clientHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    cv.style.width = W + 'px'; cv.style.height = H + 'px';
+    const pad = 28;
+    const s = Math.min((W - pad * 2) / bmp.width, (H - pad * 2) / bmp.height);
+    box = { x: (W - bmp.width * s) / 2, y: (H - bmp.height * s) / 2, w: bmp.width * s, h: bmp.height * s, dpr };
+    draw();
+  }
+
+  const toScreen = ([x, y]) => [box.x + x * box.w, box.y + y * box.h];
+  const valid = (q) => {
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = q[i], b = q[(i + 1) % 4], c = q[(i + 2) % 4];
+      const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+      const sg = Math.sign(cross);
+      if (!sg) return false;
+      if (sign && sg !== sign) return false;
+      sign = sg;
+    }
+    let area = 0;
+    for (let i = 0; i < 4; i++) area += q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1];
+    return Math.abs(area) / 2 > 0.02;
+  };
+
+  function draw() {
+    if (!box) return;
+    const q = quads[part];
+    const ok = valid(q);
+    g.setTransform(box.dpr, 0, 0, box.dpr, 0, 0);
+    g.clearRect(0, 0, cv.width, cv.height);
+    g.drawImage(bmp, box.x, box.y, box.w, box.h);
+    const pts = q.map(toScreen);
+    // làm tối phần ngoài khung
+    g.save();
+    g.fillStyle = 'rgba(8,12,20,.55)';
+    g.beginPath();
+    g.rect(box.x, box.y, box.w, box.h);
+    pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+    g.closePath();
+    g.fill('evenodd');
+    g.restore();
+    g.beginPath();
+    pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+    g.closePath();
+    g.lineWidth = 2.5;
+    g.strokeStyle = ok ? '#4C82FF' : '#F25555';
+    g.stroke();
+    pts.forEach(([x, y], i) => {
+      g.beginPath(); g.arc(x, y, drag === i ? 15 : 12, 0, Math.PI * 2);
+      g.fillStyle = 'rgba(255,255,255,.95)'; g.fill();
+      g.lineWidth = 3; g.strokeStyle = ok ? '#2F6BFF' : '#F25555'; g.stroke();
+    });
+    $('[data-act="apply"]', el).disabled = !ok;
+  }
+
+  function drawLoupe(i) {
+    const [sx, sy] = toScreen(quads[part][i]);
+    const left = sx < stage.clientWidth / 2;
+    loupe.style.left = left ? 'auto' : '16px';
+    loupe.style.right = left ? '16px' : 'auto';
+    loupe.classList.add('show');
+    const zoom = 2.4;
+    const srcSize = 120 / zoom / box.w * bmp.width;
+    const [nx, ny] = quads[part][i];
+    lg.clearRect(0, 0, 240, 240);
+    lg.save();
+    lg.beginPath(); lg.arc(120, 120, 120, 0, Math.PI * 2); lg.clip();
+    lg.fillStyle = '#111'; lg.fillRect(0, 0, 240, 240);
+    lg.drawImage(bmp, nx * bmp.width - srcSize / 2, ny * bmp.height - srcSize / 2, srcSize, srcSize, 0, 0, 240, 240);
+    lg.strokeStyle = '#4C82FF'; lg.lineWidth = 3;
+    lg.beginPath(); lg.moveTo(120, 96); lg.lineTo(120, 144); lg.moveTo(96, 120); lg.lineTo(144, 120); lg.stroke();
+    lg.restore();
+  }
+
+  cv.addEventListener('pointerdown', (e) => {
+    const r = cv.getBoundingClientRect();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    let best = -1, bd = 44;
+    quads[part].forEach((p, i) => { const [px, py] = toScreen(p); const d = Math.hypot(px - x, py - y); if (d < bd) { bd = d; best = i; } });
+    if (best < 0) return;
+    drag = best;
+    cv.setPointerCapture(e.pointerId);
+    draw(); drawLoupe(best);
+  });
+  cv.addEventListener('pointermove', (e) => {
+    if (drag < 0) return;
+    const r = cv.getBoundingClientRect();
+    const nx = Math.min(1, Math.max(0, (e.clientX - r.left - box.x) / box.w));
+    const ny = Math.min(1, Math.max(0, (e.clientY - r.top - box.y) / box.h));
+    quads[part][drag] = [nx, ny];
+    draw(); drawLoupe(drag);
+  });
+  const end = () => { drag = -1; loupe.classList.remove('show'); draw(); };
+  cv.addEventListener('pointerup', end);
+  cv.addEventListener('pointercancel', end);
+
+  const onResize = () => bmp && layout();
+  window.addEventListener('resize', onResize);
+
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-act],[data-part]');
+    if (!b) return;
+    if (b.dataset.part) {
+      part = +b.dataset.part;
+      $$('[data-part]', el).forEach((x) => x.classList.toggle('on', x === b));
+      await loadPart();
+      return;
+    }
+    switch (b.dataset.act) {
+      case 'cancel': history.back(); break;
+      case 'full': quads[part] = engine.FULL.map((p) => [...p]); draw(); break;
+      case 'auto': {
+        const q = await engine.detectBlob(page.parts[part].blob);
+        if (q) { quads[part] = q; draw(); } else toast('Không tìm thấy mép giấy, hãy kéo 4 góc');
+        break;
+      }
+      case 'apply': {
+        page.parts.forEach((p, i) => { p.quad = quads[i]; });
+        page.v++;
+        await db.putPage(page);
+        reprocess(page.id);
+        history.back();
+        break;
+      }
+    }
+  });
+
+  await loadPart();
+  return { cleanup() { window.removeEventListener('resize', onResize); if (bmp) bmp.close(); } };
+}
+
+// =============== MÀN 4: XUẤT PDF ===============
+async function exportScreen(el, params) {
+  let doc = await db.getDoc(params.docId);
+  if (!doc) { go('home', {}, { replace: true }); return; }
+  if (!doc.pageIds.length) { await db.deleteDoc(doc.id); go('home', {}, { replace: true }); return; }
+  let pages = await db.pagesOf(doc);
+  const seg = (key, opts) => `<div class="seg" data-key="${key}">${opts.map((o) => `<button type="button" class="${doc[key] === o.id ? 'on' : ''}" data-v="${o.id}">${esc(o.label)}</button>`).join('')}</div>`;
+
+  el.innerHTML = `
+    <header class="bar">
+      <button class="icon-btn" data-act="back" aria-label="Quay lại" title="Quay lại">${icon('back')}</button>
+      <h1 class="bar-title">Xuất PDF</h1>
+      <span class="bar-spacer"></span>
+    </header>
+    <main class="scroll">
+      <div class="grid"></div>
+      <p class="muted center">Giữ và kéo để đổi thứ tự · chạm để chỉnh</p>
+      <div class="card">
+        <label class="field">
+          <span class="field-label">Tên file</span>
+          <span class="input-wrap"><input class="input" type="text" maxlength="120" value="${esc(doc.name)}"><span class="suffix">.pdf</span></span>
+        </label>
+        <div class="field">
+          <span class="field-label">Phân loại</span>
+          <div class="chips wrap">${CONFIG.categories.map((c) => `<button type="button" class="chip${doc.category === c ? ' on' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
+        </div>
+        <div class="field">
+          <span class="field-label">Khổ giấy</span>${seg('pageSize', CONFIG.pageSizes)}
+        </div>
+        <div class="field">
+          <span class="field-label">Dung lượng</span>${seg('quality', CONFIG.quality)}
+          <div class="estimate" aria-live="polite"></div>
+        </div>
+      </div>
+    </main>
+    <footer class="bottom-bar">
+      <button class="btn secondary" data-act="download">Tải về</button>
+      ${canShareFiles ? '<button class="btn primary grow" data-act="share">Gửi</button>' : '<button class="btn primary grow" data-act="download">Tải PDF</button>'}
+    </footer>`;
+  if (!canShareFiles) el.querySelector('.bottom-bar .btn.secondary').remove();
+
+  const grid = $('.grid', el);
+  const estEl = $('.estimate', el);
+
+  function renderGrid() {
+    grid.innerHTML = pages.map((p, i) => `
+      <button type="button" class="tile${processing.has(p.id) || !p.thumb ? ' busy' : ''}" data-id="${p.id}" aria-label="Trang ${i + 1}">
+        <span class="tile-img"><img alt="" ${p.thumb ? `src="${objURL(p.thumb)}"` : ''}></span>
+        <span class="tile-num">${i + 1}</span>
+        <span class="tile-busy"><span class="spinner sm"></span></span>
+      </button>`).join('') +
+      `<button type="button" class="tile add" data-act="add" aria-label="Thêm trang" title="Thêm trang">${icon('plus', 28)}</button>`;
+  }
+  renderGrid();
+
+  // kéo thả đổi thứ tự
+  // eslint-disable-next-line no-undef
+  const sortable = new Sortable(grid, {
+    animation: 180, delay: 180, delayOnTouchOnly: true, filter: '.add', draggable: '.tile:not(.add)',
+    ghostClass: 'tile-ghost', chosenClass: 'tile-chosen',
+    onMove: (evt) => !evt.related.classList.contains('add'),
+    async onEnd() {
+      const ids = $$('.tile[data-id]', grid).map((t) => t.dataset.id);
+      if (ids.join() === doc.pageIds.join()) return;
+      doc.pageIds = ids;
+      pages = ids.map((id) => pages.find((p) => p.id === id));
+      await touchDoc(doc);
+      $$('.tile[data-id] .tile-num', grid).forEach((n, i) => { n.textContent = i + 1; });
+      scheduleBuild();
+    },
+  });
+
+  // ước tính dung lượng = tạo thật file PDF ở nền
+  let buildTimer = 0, buildId = 0, pdfBlob = null;
+  function scheduleBuild() {
+    pdfBlob = null;
+    estEl.innerHTML = '<span class="spinner xs"></span> Đang tính dung lượng…';
+    clearTimeout(buildTimer);
+    buildTimer = setTimeout(async () => {
+      const my = ++buildId;
+      try {
+        const blob = await makePdf({ ...doc });
+        if (my !== buildId) return;
+        pdfBlob = blob;
+        const heavy = blob.size > CONFIG.shareSizeHintBytes;
+        estEl.innerHTML = `<span class="${heavy ? 'warn' : 'ok'}">Khoảng ${fmtSize(blob.size)} · ${doc.pageIds.length} trang</span>${heavy ? '<small>File khá nặng, chọn "Nhỏ" để gửi Zalo, email nhanh hơn</small>' : ''}`;
+      } catch (e) {
+        console.error(e);
+        if (my === buildId) estEl.textContent = 'Chưa tính được dung lượng';
+      }
+    }, 350);
+  }
+  const cached = await cachedPdf(doc);
+  if (cached) { pdfBlob = cached; estEl.innerHTML = `<span class="ok">Khoảng ${fmtSize(cached.size)} · ${doc.pageIds.length} trang</span>`; } else scheduleBuild();
+
+  listeners.add(async (id) => {
+    const i = pages.findIndex((p) => p.id === id);
+    if (i < 0) return;
+    pages[i] = await db.getPage(id);
+    const t = grid.querySelector(`.tile[data-id="${id}"]`);
+    if (t) {
+      t.classList.toggle('busy', processing.has(id));
+      if (pages[i].thumb && !processing.has(id)) t.querySelector('img').src = objURL(pages[i].thumb);
+    }
+  });
+
+  let nameTimer = 0;
+  $('.input', el).addEventListener('input', (e) => {
+    clearTimeout(nameTimer);
+    nameTimer = setTimeout(async () => {
+      doc.name = e.target.value.trim() || defaultName();
+      await touchDoc(doc);
+      scheduleBuild();
+    }, 400);
+  });
+
+  async function getBlob() {
+    if (pdfBlob) return pdfBlob;
+    clearTimeout(buildTimer); buildId++;
+    busy.show('Đang tạo PDF…');
+    try {
+      pdfBlob = await makePdf({ ...doc }, (i, n) => busy.show(`Đang tạo PDF · trang ${i}/${n}`));
+      return pdfBlob;
+    } finally { busy.hide(); }
+  }
+
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-act],[data-cat],.seg button,.tile[data-id]');
+    if (!b) return;
+    if (b.matches('.tile[data-id]')) {
+      go('edit', { docId: doc.id, index: doc.pageIds.indexOf(b.dataset.id), from: 'export' });
+      return;
+    }
+    if (b.dataset.cat) {
+      doc.category = doc.category === b.dataset.cat ? null : b.dataset.cat;
+      $$('[data-cat]', el).forEach((c) => c.classList.toggle('on', c.dataset.cat === doc.category));
+      await touchDoc(doc);
+      return;
+    }
+    if (b.closest('.seg')) {
+      const key = b.closest('.seg').dataset.key;
+      if (doc[key] === b.dataset.v) return;
+      doc[key] = b.dataset.v;
+      $$('button', b.closest('.seg')).forEach((x) => x.classList.toggle('on', x === b));
+      await touchDoc(doc);
+      scheduleBuild();
+      return;
+    }
+    switch (b.dataset.act) {
+      case 'back': history.back(); break;
+      case 'add': {
+        const c = await sheet({ items: [{ label: 'Chụp thêm trang', value: 'cam' }, { label: 'Chọn ảnh từ thư viện', value: 'lib' }] });
+        if (c === 'cam') startScan({ docId: doc.id, from: 'export' });
+        else if (c === 'lib') {
+          const files = await pickImages();
+          if (!files.length) return;
+          session = { docId: doc.id, isNewDoc: false, mode: 'scan', idMode: false, idFront: null, added: [] };
+          busy.show('Đang nhập ảnh…');
+          try {
+            for (let i = 0; i < files.length; i++) { busy.show(`Đang nhập ảnh ${i + 1}/${files.length}`); await addPart(await fileToPart(files[i])); }
+          } catch (err) { console.error(err); toast('Có ảnh không đọc được'); } finally { busy.hide(); }
+          session = null;
+          doc = await db.getDoc(doc.id);
+          pages = await db.pagesOf(doc);
+          renderGrid();
+          scheduleBuild();
+        }
+        break;
+      }
+      case 'download': {
+        const blob = await getBlob();
+        downloadBlob(blob, doc.name);
+        toast('Đã tải PDF về máy');
+        break;
+      }
+      case 'share': {
+        const blob = await getBlob();
+        await shareBlob(blob, doc.name);
+        break;
+      }
+    }
+  });
+
+  return { cleanup() { clearTimeout(buildTimer); clearTimeout(nameTimer); buildId++; sortable.destroy(); } };
+}
+
+// =============== khởi động ===============
+const screens = { home: homeScreen, camera: cameraScreen, edit: editScreen, crop: cropScreen, export: exportScreen };
+
+async function boot() {
+  Object.assign(settings, (await db.getKV('settings')) || {});
+  await recoverDrafts();
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  history.replaceState({ name: 'home', params: {} }, '');
+  show({ name: 'home', params: {} });
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+
+async function recoverDrafts() {
+  // tài liệu đang chụp dở: còn trang thì giữ, trống thì xóa; trang chưa xử lý xong thì xử lý lại
+  const docs = await db.allDocsRaw();
+  for (const d of docs) {
+    if (d.draft) {
+      if (d.pageIds.length) { d.draft = false; await db.putDoc(d); } else { await db.deleteDoc(d.id); continue; }
+    }
+    const pages = await db.pagesOf(d);
+    for (const p of pages) if (!p.out || p.doneV !== p.v) reprocess(p.id);
+  }
+}
+
+boot();
