@@ -60,76 +60,110 @@ function waitIdle(ids) {
   });
 }
 
-// =============== PDF ===============
+// =============== XUẤT FILE: PDF hoặc ảnh JPG ===============
 const safeName = (s) => (s || 'Tai lieu').replace(/[\\/:*?"<>|]+/g, '-').trim().slice(0, 100) || 'Tai lieu';
-const pdfKey = (doc, pages) => JSON.stringify([pages.map((p) => `${p.id}:${p.v}`), doc.pageSize, doc.quality, doc.name]);
+const FMT = {
+  pdf: { label: 'PDF', unit: 'trang', mime: 'application/pdf' },
+  jpg: { label: 'ảnh', unit: 'ảnh', mime: 'image/jpeg' },
+};
+const outKey = (doc, pages, fmt) => JSON.stringify([fmt, pages.map((p) => `${p.id}:${p.v}`), fmt === 'pdf' ? doc.pageSize : '', doc.quality, doc.name]);
 
-async function makePdf(doc, onProgress) {
+function imageNames(name, n) {
+  const base = safeName(name);
+  if (n === 1) return [`${base}.jpg`];
+  const w = String(n).length > 1 ? 2 : 1;
+  return Array.from({ length: n }, (_, i) => `${base}-${String(i + 1).padStart(w, '0')}.jpg`);
+}
+
+// tạo file xuất: { files: [File], size }
+async function makeOutput(doc, fmt, onProgress) {
   await waitIdle(doc.pageIds);
   const pages = await db.pagesOf(doc);
   const q = CONFIG.quality.find((x) => x.id === doc.quality) || CONFIG.quality[1];
-  const images = [];
+  const scaled = [];
   for (let i = 0; i < pages.length; i++) {
     onProgress && onProgress(i + 1, pages.length);
-    const r = await engine.scale(pages[i].out, q.maxSide, q.jpeg);
-    images.push({ bytes: new Uint8Array(await r.blob.arrayBuffer()), w: r.w, h: r.h });
+    scaled.push(await engine.scale(pages[i].out, q.maxSide, q.jpeg));
   }
-  const blob = buildPdf(images, doc.pageSize, doc.name);
+  let files;
+  if (fmt === 'jpg') {
+    const names = imageNames(doc.name, scaled.length);
+    files = scaled.map((r, i) => new File([r.blob], names[i], { type: 'image/jpeg' }));
+  } else {
+    const images = [];
+    for (const r of scaled) images.push({ bytes: new Uint8Array(await r.blob.arrayBuffer()), w: r.w, h: r.h });
+    const blob = buildPdf(images, doc.pageSize, doc.name);
+    files = [new File([blob], `${safeName(doc.name)}.pdf`, { type: 'application/pdf' })];
+  }
+  const out = { key: outKey(doc, pages, fmt), files, size: files.reduce((t, f) => t + f.size, 0) };
   const fresh = await db.getDoc(doc.id);
   if (fresh) {
-    Object.assign(fresh, { pdf: blob, pdfKey: pdfKey(doc, pages), pdfSize: blob.size });
+    fresh.out = { ...(fresh.out || {}), [fmt]: out };
+    if (fmt === 'pdf') fresh.pdfSize = out.size;
     await db.putDoc(fresh);
   }
-  return blob;
+  return out;
 }
 
-async function cachedPdf(doc) {
+async function cachedOutput(doc, fmt) {
+  const c = doc.out && doc.out[fmt];
+  if (!c) return null;
   const pages = await db.pagesOf(doc);
-  if (doc.pdf && doc.pdfKey === pdfKey(doc, pages)) return doc.pdf;
-  return null;
+  return c.key === outKey(doc, pages, fmt) ? c : null;
 }
 
-function downloadBlob(blob, name) {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `${safeName(name)}.pdf`;
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+// Chrome bỏ tên file có dấu khi tải về (lưu thành "download", mất cả đuôi), nên tải về thì dùng tên không dấu
+const asciiName = (n) => n.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').replace(/[^\x20-\x7E]/g, '');
+
+async function downloadFiles(files) {
+  for (let i = 0; i < files.length; i++) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(files[i]);
+    a.download = asciiName(files[i].name);
+    document.body.appendChild(a);
+    a.click();
+    const href = a.href;
+    setTimeout(() => { URL.revokeObjectURL(href); a.remove(); }, 4000);
+    // trình duyệt cần khoảng nghỉ giữa các lần tải
+    if (i < files.length - 1) await new Promise((r) => setTimeout(r, 400));
+  }
+  toast(files.length > 1 ? `Đã tải ${files.length} ảnh về máy` : files[0].type === 'application/pdf' ? 'Đã tải PDF về máy' : 'Đã tải ảnh về máy');
 }
 
-const canShareFiles = (() => {
+const canShare = (mime) => {
   try {
-    return !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.pdf', { type: 'application/pdf' })] }));
+    return !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], mime === 'application/pdf' ? 'x.pdf' : 'x.jpg', { type: mime })] }));
   } catch { return false; }
-})();
+};
+const canShareFmt = { pdf: canShare(FMT.pdf.mime), jpg: canShare(FMT.jpg.mime) };
 
-async function shareBlob(blob, name) {
-  const file = new File([blob], `${safeName(name)}.pdf`, { type: 'application/pdf' });
-  if (canShareFiles) {
+async function shareOutput(out, fmt, title) {
+  const data = { files: out.files, title };
+  if (canShareFmt[fmt] && (!navigator.canShare || navigator.canShare(data))) {
     try {
-      await navigator.share({ files: [file], title: name });
+      await navigator.share(data);
       return;
     } catch (e) {
       if (e.name === 'AbortError') return;
       if (e.name === 'NotAllowedError') {
         // trình duyệt đòi một lần bấm mới sau khi tạo file xong
-        const ok = await confirmBox({ title: 'PDF đã sẵn sàng', message: `${safeName(name)}.pdf · ${fmtSize(blob.size)}`, ok: 'Gửi' });
-        if (ok) { try { await navigator.share({ files: [file], title: name }); } catch { /* người dùng đóng */ } }
+        const what = fmt === 'pdf' ? out.files[0].name : `${out.files.length} ảnh`;
+        const ok = await confirmBox({ title: fmt === 'pdf' ? 'PDF đã sẵn sàng' : 'Ảnh đã sẵn sàng', message: `${what} · ${fmtSize(out.size)}`, ok: 'Gửi' });
+        if (ok) { try { await navigator.share(data); } catch { /* người dùng đóng */ } }
         return;
       }
     }
   }
-  downloadBlob(blob, name);
-  toast('Đã tải PDF về máy');
+  await downloadFiles(out.files);
 }
 
-async function getPdfWithBusy(doc) {
-  const cached = await cachedPdf(doc);
-  if (cached) return cached;
-  busy.show('Đang tạo PDF…');
+async function getOutputWithBusy(doc, fmt) {
+  const cached = await cachedOutput(doc, fmt);
+  if (cached) return { out: cached, fresh: false };
+  const what = fmt === 'pdf' ? 'PDF' : 'ảnh';
+  busy.show(`Đang tạo ${what}…`);
   try {
-    return await makePdf(doc, (i, n) => busy.show(`Đang tạo PDF · trang ${i}/${n}`));
+    return { out: await makeOutput(doc, fmt, (i, n) => busy.show(`Đang tạo ${what} · trang ${i}/${n}`)), fresh: true };
   } finally { busy.hide(); }
 }
 
@@ -384,30 +418,33 @@ async function homeScreen(el) {
       const choice = await sheet({
         title: doc.name,
         items: [
-          { label: 'Gửi', value: 'share' },
-          { label: 'Tải về máy', value: 'download' },
+          { label: 'Gửi dạng PDF', value: 'share:pdf' },
+          { label: 'Gửi dạng ảnh', value: 'share:jpg' },
+          { label: 'Tải PDF về máy', value: 'download:pdf' },
+          { label: 'Tải ảnh về máy', value: 'download:jpg' },
           { label: 'Đổi tên', value: 'rename' },
           { label: 'Xóa', value: 'delete', danger: true },
         ],
       });
-      if (choice === 'share') {
-        const cached = await cachedPdf(doc);
-        if (cached) shareBlob(cached, doc.name);
+      const [action, fmt] = String(choice).split(':');
+      if (action === 'share') {
+        const { out, fresh } = await getOutputWithBusy(doc, fmt);
+        if (!fresh) shareOutput(out, fmt, doc.name);
         else {
-          const blob = await getPdfWithBusy(doc);
-          const ok = await confirmBox({ title: 'PDF đã sẵn sàng', message: `${safeName(doc.name)}.pdf · ${fmtSize(blob.size)}`, ok: 'Gửi' });
-          if (ok) shareBlob(blob, doc.name);
+          // tạo file mất thời gian: cần một lần bấm mới để mở bảng chia sẻ
+          const what = fmt === 'pdf' ? out.files[0].name : `${out.files.length} ảnh`;
+          const ok = await confirmBox({ title: fmt === 'pdf' ? 'PDF đã sẵn sàng' : 'Ảnh đã sẵn sàng', message: `${what} · ${fmtSize(out.size)}`, ok: 'Gửi' });
+          if (ok) shareOutput(out, fmt, doc.name);
           docs = await db.allDocs(); renderList();
         }
-      } else if (choice === 'download') {
-        const blob = await getPdfWithBusy(doc);
-        downloadBlob(blob, doc.name);
-        toast('Đã tải PDF về máy');
+      } else if (action === 'download') {
+        const { out } = await getOutputWithBusy(doc, fmt);
+        await downloadFiles(out.files);
         docs = await db.allDocs(); renderList();
-      } else if (choice === 'rename') {
+      } else if (action === 'rename') {
         const name = await promptBox({ title: 'Đổi tên tài liệu', value: doc.name });
         if (name) { doc.name = name; await touchDoc(doc); docs = await db.allDocs(); renderList(); }
-      } else if (choice === 'delete') {
+      } else if (action === 'delete') {
         if (await deleteDocFlow(doc)) { docs = await db.allDocs(); renderList(); }
       }
     }
@@ -1148,28 +1185,34 @@ async function exportScreen(el, params) {
   let doc = await db.getDoc(params.docId);
   if (!doc) { go('home', {}, { replace: true }); return; }
   if (!doc.pageIds.length) { await db.deleteDoc(doc.id); go('home', {}, { replace: true }); return; }
+  if (!FMT[doc.format]) doc.format = 'pdf';
   let pages = await db.pagesOf(doc);
   const seg = (key, opts) => `<div class="seg" data-key="${key}">${opts.map((o) => `<button type="button" class="${doc[key] === o.id ? 'on' : ''}" data-v="${o.id}">${esc(o.label)}</button>`).join('')}</div>`;
 
   el.innerHTML = `
     <header class="bar">
       <button class="icon-btn" data-act="back" aria-label="Quay lại" title="Quay lại">${icon('back')}</button>
-      <h1 class="bar-title">Xuất PDF</h1>
+      <h1 class="bar-title">Xuất tài liệu</h1>
       <span class="bar-spacer"></span>
     </header>
     <main class="scroll">
+      <div class="card format-card">
+        <div class="field">
+          <span class="field-label">Định dạng</span>${seg('format', [{ id: 'pdf', label: 'PDF' }, { id: 'jpg', label: 'Ảnh JPG' }])}
+        </div>
+      </div>
       <div class="grid"></div>
       <p class="muted center">Giữ và kéo để đổi thứ tự · chạm để chỉnh</p>
       <div class="card">
         <label class="field">
           <span class="field-label">Tên file</span>
-          <span class="input-wrap"><input class="input" type="text" maxlength="120" value="${esc(doc.name)}"><span class="suffix">.pdf</span></span>
+          <span class="input-wrap"><input class="input" type="text" maxlength="120" value="${esc(doc.name)}"><span class="suffix"></span></span>
         </label>
         <div class="field">
           <span class="field-label">Phân loại</span>
           <div class="chips wrap">${CONFIG.categories.map((c) => `<button type="button" class="chip${doc.category === c ? ' on' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
         </div>
-        <div class="field">
+        <div class="field" data-only="pdf">
           <span class="field-label">Khổ giấy</span>${seg('pageSize', CONFIG.pageSizes)}
         </div>
         <div class="field">
@@ -1180,12 +1223,33 @@ async function exportScreen(el, params) {
     </main>
     <footer class="bottom-bar">
       <button class="btn secondary" data-act="download">Tải về</button>
-      ${canShareFiles ? '<button class="btn primary grow" data-act="share">Gửi</button>' : '<button class="btn primary grow" data-act="download">Tải PDF</button>'}
+      <button class="btn primary grow" data-act="share"></button>
     </footer>`;
-  if (!canShareFiles) el.querySelector('.bottom-bar .btn.secondary').remove();
 
   const grid = $('.grid', el);
   const estEl = $('.estimate', el);
+  const suffix = $('.suffix', el);
+  const secondaryBtn = $('.bottom-bar .btn.secondary', el);
+  const primaryBtn = $('.bottom-bar .btn.primary', el);
+
+  // cập nhật các phần phụ thuộc định dạng
+  function applyFormat() {
+    const fmt = doc.format;
+    const n = doc.pageIds.length;
+    $$('[data-only]', el).forEach((x) => { x.hidden = x.dataset.only !== fmt; });
+    suffix.textContent = fmt === 'pdf' ? '.pdf' : n > 1 ? `-${'1'.padStart(String(n).length > 1 ? 2 : 1, '0')}.jpg, …` : '.jpg';
+    if (canShareFmt[fmt]) {
+      secondaryBtn.hidden = false;
+      primaryBtn.textContent = fmt === 'pdf' ? 'Gửi PDF' : 'Gửi ảnh';
+      primaryBtn.dataset.act = 'share';
+    } else {
+      // máy không có bảng chia sẻ (máy tính): chỉ còn nút tải
+      secondaryBtn.hidden = true;
+      primaryBtn.textContent = fmt === 'pdf' ? 'Tải PDF' : (n > 1 ? `Tải ${n} ảnh` : 'Tải ảnh');
+      primaryBtn.dataset.act = 'download';
+    }
+  }
+  applyFormat();
 
   function renderGrid() {
     grid.innerHTML = pages.map((p, i) => `
@@ -1215,28 +1279,43 @@ async function exportScreen(el, params) {
     },
   });
 
-  // ước tính dung lượng = tạo thật file PDF ở nền
-  let buildTimer = 0, buildId = 0, pdfBlob = null;
+  // giữ bản file vừa tạo trong doc đang mở, để lần lưu sau không ghi đè mất
+  function remember(fmt, out) {
+    doc.out = { ...(doc.out || {}), [fmt]: out };
+    if (fmt === 'pdf') doc.pdfSize = out.size;
+  }
+
+  // ước tính dung lượng = tạo thật file ở nền
+  let buildTimer = 0, buildId = 0, output = null;
+  function showEstimate(out) {
+    const heavy = out.size > CONFIG.shareSizeHintBytes;
+    const unit = FMT[doc.format].unit;
+    estEl.innerHTML = `<span class="${heavy ? 'warn' : 'ok'}">Khoảng ${fmtSize(out.size)} · ${doc.pageIds.length} ${unit}</span>${heavy ? '<small>File khá nặng, chọn "Nhỏ" để gửi Zalo, email nhanh hơn</small>' : ''}`;
+  }
   function scheduleBuild() {
-    pdfBlob = null;
+    output = null;
     estEl.innerHTML = '<span class="spinner xs"></span> Đang tính dung lượng…';
     clearTimeout(buildTimer);
     buildTimer = setTimeout(async () => {
       const my = ++buildId;
+      const fmt = doc.format;
       try {
-        const blob = await makePdf({ ...doc });
-        if (my !== buildId) return;
-        pdfBlob = blob;
-        const heavy = blob.size > CONFIG.shareSizeHintBytes;
-        estEl.innerHTML = `<span class="${heavy ? 'warn' : 'ok'}">Khoảng ${fmtSize(blob.size)} · ${doc.pageIds.length} trang</span>${heavy ? '<small>File khá nặng, chọn "Nhỏ" để gửi Zalo, email nhanh hơn</small>' : ''}`;
+        const out = await makeOutput({ ...doc }, fmt);
+        if (my !== buildId || fmt !== doc.format) return;
+        output = out;
+        remember(fmt, out);
+        showEstimate(out);
       } catch (e) {
         console.error(e);
         if (my === buildId) estEl.textContent = 'Chưa tính được dung lượng';
       }
     }, 350);
   }
-  const cached = await cachedPdf(doc);
-  if (cached) { pdfBlob = cached; estEl.innerHTML = `<span class="ok">Khoảng ${fmtSize(cached.size)} · ${doc.pageIds.length} trang</span>`; } else scheduleBuild();
+  async function loadOrBuild() {
+    const cached = await cachedOutput(doc, doc.format);
+    if (cached) { clearTimeout(buildTimer); buildId++; output = cached; showEstimate(cached); } else scheduleBuild();
+  }
+  await loadOrBuild();
 
   listeners.add(async (id) => {
     const i = pages.findIndex((p) => p.id === id);
@@ -1259,13 +1338,16 @@ async function exportScreen(el, params) {
     }, 400);
   });
 
-  async function getBlob() {
-    if (pdfBlob) return pdfBlob;
+  async function getOutput() {
+    if (output) return output;
     clearTimeout(buildTimer); buildId++;
-    busy.show('Đang tạo PDF…');
+    const what = doc.format === 'pdf' ? 'PDF' : 'ảnh';
+    busy.show(`Đang tạo ${what}…`);
     try {
-      pdfBlob = await makePdf({ ...doc }, (i, n) => busy.show(`Đang tạo PDF · trang ${i}/${n}`));
-      return pdfBlob;
+      output = await makeOutput({ ...doc }, doc.format, (i, n) => busy.show(`Đang tạo ${what} · trang ${i}/${n}`));
+      remember(doc.format, output);
+      showEstimate(output);
+      return output;
     } finally { busy.hide(); }
   }
 
@@ -1288,7 +1370,7 @@ async function exportScreen(el, params) {
       doc[key] = b.dataset.v;
       $$('button', b.closest('.seg')).forEach((x) => x.classList.toggle('on', x === b));
       await touchDoc(doc);
-      scheduleBuild();
+      if (key === 'format') { applyFormat(); await loadOrBuild(); } else scheduleBuild();
       return;
     }
     switch (b.dataset.act) {
@@ -1306,21 +1388,22 @@ async function exportScreen(el, params) {
           } catch (err) { console.error(err); toast('Có ảnh không đọc được'); } finally { busy.hide(); }
           session = null;
           doc = await db.getDoc(doc.id);
+          if (!FMT[doc.format]) doc.format = 'pdf';
           pages = await db.pagesOf(doc);
           renderGrid();
+          applyFormat();
           scheduleBuild();
         }
         break;
       }
       case 'download': {
-        const blob = await getBlob();
-        downloadBlob(blob, doc.name);
-        toast('Đã tải PDF về máy');
+        const out = await getOutput();
+        await downloadFiles(out.files);
         break;
       }
       case 'share': {
-        const blob = await getBlob();
-        await shareBlob(blob, doc.name);
+        const out = await getOutput();
+        await shareOutput(out, doc.format, doc.name);
         break;
       }
     }
