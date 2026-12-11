@@ -61,6 +61,16 @@ export const engine = {
       maxSide: P.previewMaxSide, idCard: CONFIG.idCard, trim: P.edgeTrim, binding: P.removeBinding, borderBand: P.borderClean, shape: P.shape,
     });
   },
+  // ảnh gốc đã cắt (chưa lọc), cỡ vừa màn hình: dùng cho nút "So gốc"
+  async cropped(page, maxSide) {
+    const part = page.parts[0];
+    const r = await call('previews', {
+      part: { blob: part.blob, quad: part.quad, rotation: part.rotation || 0, full: isFull(part.quad) },
+      kind: page.kind, filters: ['original'], maxSide, idCard: CONFIG.idCard,
+      trim: P.edgeTrim, binding: P.removeBinding, borderBand: P.borderClean, shape: P.shape,
+    });
+    return r.original;
+  },
   // tinh chỉnh khung (từ khung xanh lúc chụp) trên ảnh lớn
   async refine(blob, quad) {
     try { return await call('refine', { blob, quad, refineSide: CONFIG.detection.refineMaxSide }); } catch { return quad; }

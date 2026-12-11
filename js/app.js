@@ -1238,13 +1238,14 @@ async function editScreen(el, params) {
       <h1 class="bar-title doc-title">${esc(doc.name)}</h1>
       <button class="text-btn accent" data-act="next">${fromExport ? 'Xong' : 'Tiếp tục'}</button>
     </header>
-    <div class="stage" aria-label="Các trang"><div class="track"></div></div>
+    <div class="stage" aria-label="Các trang"><div class="track"></div><div class="orig-tag">Ảnh gốc · thả tay để xem bản đã sửa</div></div>
     <div class="pager">
       <div class="pager-box">
         <button class="pager-btn" data-act="prev" aria-label="Trang trước" title="Trang trước">${icon('back', 22)}</button>
         <span class="pager-num" aria-live="polite"></span>
         <button class="pager-btn" data-act="nextPage" aria-label="Trang sau" title="Trang sau">${icon('forward', 22)}</button>
       </div>
+      <button class="cmp-btn" aria-label="Giữ để xem ảnh gốc" title="Giữ để xem ảnh gốc">${icon('compare', 20)}<span>So gốc</span></button>
     </div>
     <div class="edit-panel">
       <label class="apply-all-row"><span class="check"><input type="checkbox" ${settings.applyAll ? 'checked' : ''}><i>${icon('check', 14)}</i></span>Áp dụng bộ lọc cho tất cả trang</label>
@@ -1286,7 +1287,7 @@ async function editScreen(el, params) {
   }
 
   function slideHTML(p) {
-    return `<div class="slide" data-id="${p.id}"><div class="slide-inner"><img alt="" draggable="false"><div class="slide-busy"><div class="spinner"></div></div><div class="slide-refine"><span class="spinner xs light"></span>Đang làm nét</div></div></div>`;
+    return `<div class="slide" data-id="${p.id}"><div class="slide-inner"><img alt="" draggable="false"><img class="orig" alt="" draggable="false"><div class="slide-busy"><div class="spinner"></div></div><div class="slide-refine"><span class="spinner xs light"></span>Đang làm nét</div></div></div>`;
   }
   function renderSlides() {
     track.innerHTML = pages.map(slideHTML).join('');
@@ -1308,6 +1309,7 @@ async function editScreen(el, params) {
   }
 
   function goTo(i, animate = true) {
+    showOrig(false);
     i = Math.max(0, Math.min(pages.length - 1, i));
     const changed = i !== index;
     index = i;
@@ -1380,6 +1382,7 @@ async function editScreen(el, params) {
     if (!p) return;
     updatePager();
     $$('.ftile', el).forEach((t) => { const on = t.dataset.filter === p.filter; t.classList.toggle('on', on); t.setAttribute('aria-checked', on); });
+    cmpBtn.hidden = p.filter === 'original';
     const key = previewKey(p);
     const tok = ++previewToken;
     let prev = previewCache.get(key);
@@ -1391,6 +1394,44 @@ async function editScreen(el, params) {
     if (tok !== previewToken) return;
     $$('.ftile', el).forEach((t) => { const b = prev[t.dataset.filter]; if (b) t.querySelector('img').src = objURL(b); });
   }
+
+  // ----- nút "So gốc": giữ để xem ảnh gốc đã cắt, thả ra về bản đã sửa -----
+  const cmpBtn = $('.cmp-btn', el);
+  const origTag = $('.orig-tag', el);
+  const origCache = new Map(); // ảnh gốc nét, theo khung cắt của trang
+  let holding = false;
+  async function showOrig(on) {
+    if (holding === on) return;
+    holding = on;
+    cmpBtn.classList.toggle('on', on);
+    origTag.classList.toggle('show', on);
+    const p = pages[index];
+    const s = p && track.querySelector(`.slide[data-id="${p.id}"]`);
+    $$('.slide.orig-on', track).forEach((x) => x.classList.remove('orig-on'));
+    if (!on || !s) return;
+    const o = s.querySelector('img.orig');
+    const key = previewKey(p);
+    if (o.dataset.k !== key) {
+      // hiện ngay ảnh xem trước (nhỏ) nếu có, rồi thay bằng ảnh nét khi xong
+      const pre = previewCache.get(key);
+      if (pre && pre.original) { o.src = objURL(pre.original); o.dataset.k = ''; }
+    }
+    s.classList.add('orig-on');
+    if (o.dataset.k === key) return;
+    let big = origCache.get(key);
+    if (!big) {
+      try { big = await engine.cropped(p, CONFIG.processing.compareMaxSide); } catch { return; }
+      origCache.set(key, big);
+    }
+    o.src = objURL(big); o.dataset.k = key;
+  }
+  cmpBtn.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    try { cmpBtn.setPointerCapture(e.pointerId); } catch { /* bỏ qua */ }
+    showOrig(true);
+  });
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) cmpBtn.addEventListener(ev, () => showOrig(false));
+  cmpBtn.addEventListener('contextmenu', (e) => e.preventDefault());
 
   renderSlides();
   requestAnimationFrame(() => { place(false); updatePanel(); });
