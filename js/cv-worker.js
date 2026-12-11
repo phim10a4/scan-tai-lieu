@@ -332,17 +332,34 @@ function bindingCuts(rgba, cfg) {
   const d = gray.data;
   const dark = (x, y) => d[y * w + x] < thr;
 
-  // tỉ lệ điểm tối của 1 đường song song với mép, ở khoảng cách k tính từ mép
-  function frac(side, k) {
-    let n = 0, c = 0;
-    if (side === 'left' || side === 'right') {
-      const x = side === 'left' ? k : w - 1 - k;
-      for (let y = 0; y < h; y++) { n++; if (dark(x, y)) c++; }
-    } else {
-      const y = side === 'top' ? k : h - 1 - k;
-      for (let x = 0; x < w; x++) { n++; if (dark(x, y)) c++; }
+  // 1 đường song song với mép, cách mép k điểm ảnh: có phải gáy/dải tối không?
+  // - dải tối liền (mép bàn, bóng): phần lớn đường là điểm tối
+  // - gáy lò xo, lỗ bấm: các đốm tối lặp lại đều đặn dọc theo mép
+  // Logo, tiêu đề, chữ sát mép không lặp đều nên không bị cắt.
+  function isBinding(side, k) {
+    const vert = side === 'left' || side === 'right';
+    const n = vert ? h : w;
+    const fixed = side === 'left' || side === 'top' ? k : (vert ? w : h) - 1 - k;
+    let c = 0;
+    const starts = [];
+    let inRun = false, gap = 0;
+    for (let i = 0; i < n; i++) {
+      const dk = vert ? dark(fixed, i) : dark(i, fixed);
+      if (dk) {
+        c++;
+        if (!inRun) { if (gap > 2 || !starts.length) starts.push(i); inRun = true; }
+        gap = 0;
+      } else { gap++; if (gap > 2) inRun = false; }
     }
-    return c / n;
+    const f = c / n;
+    if (f > cfg.solidDark) return true;
+    if (f < cfg.minDark || starts.length < cfg.minRings) return false;
+    const diffs = [];
+    for (let i = 1; i < starts.length; i++) diffs.push(starts[i] - starts[i - 1]);
+    const sorted = [...diffs].sort((x, y) => x - y);
+    const med = sorted[Math.floor(sorted.length / 2)];
+    const regular = diffs.filter((v) => Math.abs(v - med) <= med * 0.35).length / diffs.length;
+    return regular >= cfg.regularity;
   }
   const cuts = {};
   for (const side of ['left', 'right', 'top', 'bottom']) {
@@ -351,7 +368,7 @@ function bindingCuts(rgba, cfg) {
     const gapMax = Math.max(2, Math.round(len * cfg.maxGap));
     let last = -1, gap = 0;
     for (let k = 0; k < depth; k++) {
-      if (frac(side, k) > cfg.minDark) { last = k; gap = 0; } else if (++gap > gapMax) break;
+      if (isBinding(side, k)) { last = k; gap = 0; } else if (++gap > gapMax) break;
       if (last < 0 && k > gapMax) break; // dải tối phải bắt đầu sát mép
     }
     cuts[side] = last >= 0 ? Math.min(cfg.maxDepth, (last + 1) / len + cfg.extra) : 0;

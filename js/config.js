@@ -2,7 +2,7 @@
 // Mọi thông số chỉnh được của app nằm ở đây.
 export const CONFIG = {
   appName: 'Quét PDF',
-  version: '1.5.0',
+  version: '1.5.1',
 
   camera: {
     idealWidth: 3840,          // xin độ phân giải cao nhất có thể
@@ -38,7 +38,10 @@ export const CONFIG = {
     // bỏ gáy lò xo, lỗ bấm, dải tối dính ở mép trang (đặt null để tắt)
     removeBinding: {
       maxDepth: 0.12,   // cắt sâu tối đa 12% mỗi cạnh
-      minDark: 0.16,    // 1 đường sát mép có >16% điểm tối thì coi là gáy/mép tối
+      minDark: 0.16,    // gáy lò xo: đường sát mép có >16% điểm tối…
+      minRings: 8,      // …gồm ít nhất 8 đốm tối…
+      regularity: 0.7,  // …lặp lại đều (70% khoảng cách giống nhau)
+      solidDark: 0.6,   // hoặc là dải tối liền (>60% điểm tối): mép bàn, bóng
       maxGap: 0.012,    // cho phép hở tối đa 1.2% giữa vòng lò xo và lỗ bấm
       darkRatio: 0.72,  // điểm tối: tối hơn 72% màu giấy
       extra: 0.006,     // cắt thêm một chút sau dải tối
