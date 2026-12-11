@@ -13,6 +13,8 @@ const settings = {
   auto: CONFIG.autoCapture.enabledByDefault,
   pageSize: CONFIG.defaultPageSize,
   quality: CONFIG.defaultQuality,
+  shotMode: 'single', // 'single' | 'batch'
+  applyAll: false,
 };
 async function saveSettings() { await db.setKV('settings', { ...settings }); }
 
@@ -535,14 +537,13 @@ async function cameraScreen(el, params, ctx) {
     const p = await db.getPage(s.retakePageId);
     s.idMode = p && p.kind === 'id';
   }
-  let auto = settings.auto;
+  const auto = settings.auto;
 
   el.innerHTML = `
     <div class="cam-top">
       <button class="icon-btn on-dark" data-act="close" aria-label="Đóng" title="Đóng">${icon('close')}</button>
       <button class="icon-btn on-dark" data-act="torch" aria-label="Bật đèn" title="Đèn" hidden>${icon('flash')}</button>
       <div class="grow"></div>
-      <label class="auto-toggle"><span>Tự chụp</span><span class="switch dark"><input type="checkbox" ${auto ? 'checked' : ''}><i></i></span></label>
     </div>
     <div class="viewport">
       <video playsinline muted autoplay></video>
@@ -552,17 +553,26 @@ async function cameraScreen(el, params, ctx) {
       <div class="cam-error" hidden></div>
     </div>
     <div class="cam-modes" ${retake ? 'hidden' : ''}>
-      <div class="seg dark"><button data-mode="doc" class="${!s.idMode ? 'on' : ''}">Tài liệu</button><button data-mode="id" class="${s.idMode ? 'on' : ''}">CCCD 2 mặt</button></div>
+      <div class="shot-pill" role="radiogroup" aria-label="Kiểu chụp"><button data-shot="single" role="radio">Đơn</button><button data-shot="batch" role="radio">Hàng loạt</button></div>
+      <div class="kind-tabs" role="tablist"><button data-mode="doc" role="tab" class="${!s.idMode ? 'on' : ''}">Tài liệu</button><button data-mode="id" role="tab" class="${s.idMode ? 'on' : ''}">CCCD 2 mặt</button></div>
     </div>
     <div class="cam-bottom">
       <button class="icon-btn on-dark lg" data-act="gallery" aria-label="Chọn ảnh từ thư viện" title="Chọn ảnh từ thư viện">${icon('image', 26)}</button>
       <button class="shutter" data-act="shutter" aria-label="Chụp"><span></span></button>
-      <button class="done" data-act="done" ${retake ? 'hidden' : ''} aria-label="Xong">
+      <button class="done" data-act="done" aria-label="Xong">
         <span class="done-stack"><img alt=""><b class="done-count">0</b></span>
         <span class="done-label">Xong</span>
       </button>
-      ${retake ? '<span class="cam-spacer"></span>' : ''}
+      <span class="cam-spacer"></span>
     </div>`;
+
+  let batch = !retake && settings.shotMode === 'batch';
+  function applyShotMode() {
+    $$('[data-shot]', el).forEach((x) => { const on = (x.dataset.shot === 'batch') === batch; x.classList.toggle('on', on); x.setAttribute('aria-checked', on); });
+    $('.done', el).hidden = !batch || retake;
+    $('.cam-spacer', el).hidden = batch && !retake;
+  }
+  applyShotMode();
 
   const video = $('video', el);
   const canvas = $('.cam-overlay', el);
@@ -602,6 +612,7 @@ async function cameraScreen(el, params, ctx) {
     if (!target) return setHint(`${side}${s.idMode ? 'Đưa thẻ vào khung hình' : 'Đưa tài liệu vào khung hình'}`, '');
     if (!armed) return setHint(`${side}Đã chụp · ${s.idMode ? 'lật thẻ' : 'đổi trang tiếp theo'}`, 'done');
     if (auto) return setHint(`${side}Giữ yên máy…`, 'hold');
+    if (batch && !s.idMode) return setHint(`Trang ${s.added.length + 1} · bấm nút để chụp`, 'found');
     return setHint(`${side}Đã thấy mép giấy · bấm nút để chụp`, 'found');
   }
 
@@ -761,6 +772,7 @@ async function cameraScreen(el, params, ctx) {
       const res = await addPart({ blob, quad, rotation: 0 });
       if (res.needBack) { toast('Đã chụp mặt trước · lật thẻ để chụp mặt sau'); }
       if (res.retakeDone) { finishRetake(); return; }
+      if (res.page && !batch) { ctx.guard = null; running = false; await finishSession(); return; }
       refreshHint();
     } catch (e) {
       console.error(e);
@@ -787,6 +799,7 @@ async function cameraScreen(el, params, ctx) {
         if (res.retakeDone) { busy.hide(); finishRetake(); return; }
       }
     } catch (e) { console.error(e); toast('Có ảnh không đọc được'); } finally { busy.hide(); }
+    if (!batch && s.added.length) { ctx.guard = null; running = false; await finishSession(); return; }
     refreshHint();
   }
 
@@ -807,8 +820,14 @@ async function cameraScreen(el, params, ctx) {
   }
 
   el.addEventListener('click', async (e) => {
-    const b = e.target.closest('[data-act],[data-mode]');
+    const b = e.target.closest('[data-act],[data-mode],[data-shot]');
     if (!b) return;
+    if (b.dataset.shot) {
+      batch = b.dataset.shot === 'batch';
+      settings.shotMode = b.dataset.shot; saveSettings();
+      applyShotMode(); refreshHint();
+      return;
+    }
     if (b.dataset.mode) {
       const idMode = b.dataset.mode === 'id';
       if (s.idFront && !idMode) s.idFront = null;
@@ -832,7 +851,6 @@ async function cameraScreen(el, params, ctx) {
       b.classList.toggle('on', torchOn);
     }
   });
-  $('.auto-toggle input', el).addEventListener('change', (e) => { auto = e.target.checked; settings.auto = auto; saveSettings(); refreshHint(); });
 
   start();
   draw();
@@ -852,73 +870,157 @@ async function editScreen(el, params) {
   const doc = await db.getDoc(params.docId);
   if (!doc || !doc.pageIds.length) { go('home', {}, { replace: true }); return; }
   let pages = await db.pagesOf(doc);
-  let index = Math.min(params.index || 0, pages.length - 1);
+  let index = Math.max(0, Math.min(params.index || 0, pages.length - 1));
   const fromExport = params.from === 'export';
 
   el.innerHTML = `
     <header class="bar dark">
       <button class="icon-btn on-dark" data-act="back" aria-label="Quay lại" title="Quay lại">${icon('back')}</button>
-      <h1 class="bar-title"></h1>
+      <h1 class="bar-title doc-title">${esc(doc.name)}</h1>
       <button class="text-btn accent" data-act="next">${fromExport ? 'Xong' : 'Tiếp tục'}</button>
     </header>
-    <div class="carousel" tabindex="0" aria-label="Các trang"></div>
+    <div class="stage" aria-label="Các trang"><div class="track"></div></div>
+    <div class="pager">
+      <div class="pager-box">
+        <button class="pager-btn" data-act="prev" aria-label="Trang trước" title="Trang trước">${icon('back', 22)}</button>
+        <span class="pager-num" aria-live="polite"></span>
+        <button class="pager-btn" data-act="nextPage" aria-label="Trang sau" title="Trang sau">${icon('forward', 22)}</button>
+      </div>
+    </div>
     <div class="edit-panel">
+      <label class="apply-all-row"><span class="check"><input type="checkbox" ${settings.applyAll ? 'checked' : ''}><i>${icon('check', 14)}</i></span>Áp dụng bộ lọc cho tất cả trang</label>
       <div class="filters" role="radiogroup" aria-label="Bộ lọc">
         ${CONFIG.filters.map((f) => `<button class="ftile" data-filter="${f.id}" role="radio"><span class="fimg"><img alt=""></span><span class="flabel">${esc(f.label)}</span></button>`).join('')}
       </div>
-      <button class="text-btn small apply-all" data-act="applyAll">Áp dụng bộ lọc này cho tất cả trang</button>
       <div class="toolbar">
-        <button class="icon-btn on-dark" data-act="crop" aria-label="Cắt góc" title="Cắt góc">${icon('crop')}</button>
-        <button class="icon-btn on-dark" data-act="rotate" aria-label="Xoay" title="Xoay">${icon('rotate')}</button>
         <button class="icon-btn on-dark" data-act="retake" aria-label="Chụp lại" title="Chụp lại">${icon('retake')}</button>
+        <button class="icon-btn on-dark" data-act="rotate" aria-label="Xoay" title="Xoay">${icon('rotate')}</button>
+        <button class="icon-btn on-dark" data-act="crop" aria-label="Cắt góc" title="Cắt góc">${icon('crop')}</button>
         <button class="icon-btn on-dark" data-act="delete" aria-label="Xóa trang" title="Xóa trang">${icon('trash')}</button>
       </div>
     </div>`;
 
-  const car = $('.carousel', el);
-  const title = $('.bar-title', el);
+  const stage = $('.stage', el);
+  const track = $('.track', el);
+  const numEl = $('.pager-num', el);
+  const applyAllBox = $('.apply-all-row input', el);
+  applyAllBox.onchange = () => { settings.applyAll = applyAllBox.checked; saveSettings(); };
 
-  function slideHTML(p) {
-    return `<div class="slide" data-id="${p.id}"><div class="slide-inner"><img alt=""><div class="slide-busy"><div class="spinner"></div></div><div class="slide-refine"><span class="spinner xs light"></span>Đang làm nét</div></div></div>`;
+  // ----- bộ lật trang: trang giữa, hai trang bên ló ra ở mép -----
+  const GAP = 14;
+  let slideW = 0, dragX = 0;
+  function geometry() {
+    const W = stage.clientWidth;
+    slideW = Math.round(W * (pages.length > 1 ? 0.8 : 0.88));
+    return W;
   }
-  function renderSlides() {
-    car.innerHTML = pages.map(slideHTML).join('');
-    pages.forEach(updateSlide);
-  }
-  function updateSlide(p) {
-    const s = car.querySelector(`.slide[data-id="${p.id}"]`);
-    if (!s) return;
-    const img = s.querySelector('img');
-    const busyNow = processing.has(p.id) || !p.out;
-    // khi đang hiện ảnh xem trước của bộ lọc mới thì giữ nó tới khi có bản nét
-    if (p.out && img.dataset.v !== String(p.doneV) && !(busyNow && img.dataset.v === 'preview')) {
-      img.src = objURL(p.out); img.dataset.v = p.doneV;
-    }
-    if (!busyNow && img.dataset.v === 'preview' && p.out) { img.src = objURL(p.out); img.dataset.v = p.doneV; }
-    s.classList.toggle('busy', busyNow);
-    s.classList.toggle('has-img', !!img.getAttribute('src'));
-    keepPosition();
-  }
-
-  // Giữ đúng trang đang xem: không để khung trượt tự nhảy khi ảnh vừa xử lý xong được thay vào
-  let touching = false, lastScroll = 0;
-  function keepPosition() {
-    requestAnimationFrame(() => {
-      if (touching || performance.now() - lastScroll < 300 || !car.clientWidth) return;
-      const target = index * car.clientWidth;
-      if (Math.abs(car.scrollLeft - target) > 2) car.scrollTo({ left: target, behavior: 'instant' });
+  function place(animate) {
+    const W = geometry();
+    const offset = (W - slideW) / 2 - index * (slideW + GAP) + dragX;
+    track.style.transition = animate ? 'transform .28s cubic-bezier(.2,.8,.2,1)' : 'none';
+    track.style.transform = `translate3d(${offset}px,0,0)`;
+    $$('.slide', track).forEach((s, i) => {
+      s.style.width = `${slideW}px`;
+      s.style.left = `${i * (slideW + GAP)}px`;
+      s.classList.toggle('current', i === index);
     });
   }
 
+  function slideHTML(p) {
+    return `<div class="slide" data-id="${p.id}"><div class="slide-inner"><img alt="" draggable="false"><div class="slide-busy"><div class="spinner"></div></div><div class="slide-refine"><span class="spinner xs light"></span>Đang làm nét</div></div></div>`;
+  }
+  function renderSlides() {
+    track.innerHTML = pages.map(slideHTML).join('');
+    pages.forEach(updateSlide);
+    place(false);
+  }
+  function updateSlide(p) {
+    const s = track.querySelector(`.slide[data-id="${p.id}"]`);
+    if (!s) return;
+    const img = s.querySelector('img');
+    const busyNow = processing.has(p.id) || !p.out;
+    // đang hiện ảnh xem trước của bộ lọc mới thì giữ tới khi có bản nét
+    const showingPreview = img.dataset.v === 'preview';
+    if (p.out && (!showingPreview || !busyNow) && img.dataset.v !== String(p.doneV)) {
+      img.src = objURL(p.out); img.dataset.v = p.doneV;
+    }
+    s.classList.toggle('busy', busyNow);
+    s.classList.toggle('has-img', !!img.getAttribute('src'));
+  }
+
+  function goTo(i, animate = true) {
+    i = Math.max(0, Math.min(pages.length - 1, i));
+    const changed = i !== index;
+    index = i;
+    dragX = 0;
+    place(animate);
+    if (changed) updatePanel(); else updatePager();
+  }
+
+  function updatePager() {
+    numEl.textContent = `${index + 1}/${pages.length}`;
+    $('[data-act="prev"]', el).disabled = index === 0;
+    $('[data-act="nextPage"]', el).disabled = index >= pages.length - 1;
+  }
+
+  // vuốt ngang
+  let startX = 0, startY = 0, startT = 0, dragging = false, decided = false, horizontal = false;
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    startX = e.clientX; startY = e.clientY; startT = performance.now();
+    dragging = true; decided = false; horizontal = false;
+  });
+  stage.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - startX, dy = e.clientY - startY;
+    if (!decided && Math.hypot(dx, dy) > 8) {
+      decided = true; horizontal = Math.abs(dx) > Math.abs(dy);
+      if (horizontal) stage.setPointerCapture(e.pointerId);
+    }
+    if (!horizontal) return;
+    // kéo quá trang đầu/cuối thì chậm lại
+    const edge = (index === 0 && dx > 0) || (index === pages.length - 1 && dx < 0);
+    dragX = edge ? dx * 0.3 : dx;
+    place(false);
+  });
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    if (!horizontal) return;
+    const dx = e.clientX - startX;
+    const v = dx / Math.max(1, performance.now() - startT); // px/ms
+    let i = index;
+    if (dx < -slideW * 0.22 || v < -0.45) i = index + 1;
+    else if (dx > slideW * 0.22 || v > 0.45) i = index - 1;
+    goTo(i);
+  };
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', endDrag);
+  // bấm vào trang ló ra ở mép để sang trang đó
+  stage.addEventListener('click', (e) => {
+    if (horizontal) return;
+    const s = e.target.closest('.slide');
+    if (!s) return;
+    const i = pages.findIndex((p) => p.id === s.dataset.id);
+    if (i >= 0 && i !== index) goTo(i);
+  });
+  const onKey = (e) => {
+    if (e.key === 'ArrowLeft') goTo(index - 1);
+    else if (e.key === 'ArrowRight') goTo(index + 1);
+  };
+  window.addEventListener('keydown', onKey);
+  const onResize = () => place(false);
+  window.addEventListener('resize', onResize);
+
+  // ----- bộ lọc -----
   const previewCache = new Map();
   const previewKey = (p) => p.id + JSON.stringify(p.parts.map((x) => [x.quad, x.rotation]));
   let previewToken = 0;
   async function updatePanel() {
     const p = pages[index];
     if (!p) return;
-    title.textContent = `Trang ${index + 1}/${pages.length}`;
+    updatePager();
     $$('.ftile', el).forEach((t) => { const on = t.dataset.filter === p.filter; t.classList.toggle('on', on); t.setAttribute('aria-checked', on); });
-    $('.apply-all', el).hidden = pages.length < 2;
     const key = previewKey(p);
     const tok = ++previewToken;
     let prev = previewCache.get(key);
@@ -932,25 +1034,7 @@ async function editScreen(el, params) {
   }
 
   renderSlides();
-  requestAnimationFrame(() => { car.scrollLeft = index * car.clientWidth; updatePanel(); });
-
-  let scrollT = 0;
-  const settle = () => {
-    if (touching) return;
-    const i = Math.round(car.scrollLeft / car.clientWidth);
-    if (i !== index && pages[i]) { index = i; updatePanel(); }
-  };
-  car.addEventListener('touchstart', () => { touching = true; }, { passive: true });
-  car.addEventListener('touchend', () => { touching = false; lastScroll = performance.now(); }, { passive: true });
-  car.addEventListener('touchcancel', () => { touching = false; }, { passive: true });
-  car.addEventListener('scroll', () => {
-    lastScroll = performance.now();
-    clearTimeout(scrollT);
-    scrollT = setTimeout(settle, 160);
-  }, { passive: true });
-  car.addEventListener('scrollend', () => { clearTimeout(scrollT); settle(); });
-  const onResize = () => keepPosition();
-  window.addEventListener('resize', onResize);
+  requestAnimationFrame(() => { place(false); updatePanel(); });
 
   listeners.add(async (id) => {
     const i = pages.findIndex((p) => p.id === id);
@@ -966,6 +1050,16 @@ async function editScreen(el, params) {
     await db.putPage(p);
     await touchDoc(doc);
     reprocess(p.id);
+  }
+
+  function showPreview(p) {
+    const prev = previewCache.get(previewKey(p));
+    const slide = track.querySelector(`.slide[data-id="${p.id}"]`);
+    if (prev && prev[p.filter] && slide) {
+      const img = slide.querySelector('img');
+      img.src = objURL(prev[p.filter]); img.dataset.v = 'preview';
+      slide.classList.add('has-img');
+    }
   }
 
   async function removeCurrent() {
@@ -984,7 +1078,6 @@ async function editScreen(el, params) {
     pages.splice(index, 1);
     index = Math.min(index, pages.length - 1);
     renderSlides();
-    car.scrollLeft = index * car.clientWidth;
     updatePanel();
     toast('Đã xóa trang', {
       action: 'Hoàn tác',
@@ -993,7 +1086,7 @@ async function editScreen(el, params) {
         if (!d) return;
         d.pageIds.splice(pos, 0, p.id); await touchDoc(d);
         doc.pageIds = d.pageIds;
-        if (current && current.name === 'edit') { pages.splice(pos, 0, p); index = pos; renderSlides(); car.scrollLeft = index * car.clientWidth; updatePanel(); }
+        if (current && current.name === 'edit') { pages.splice(pos, 0, p); index = pos; renderSlides(); updatePanel(); }
       },
       async onClose() {
         const d = await db.getDoc(doc.id);
@@ -1007,18 +1100,16 @@ async function editScreen(el, params) {
     if (!b) return;
     const p = pages[index];
     if (b.dataset.filter) {
-      if (p.filter === b.dataset.filter) return;
-      p.filter = b.dataset.filter;
-      $$('.ftile', el).forEach((t) => { const on = t.dataset.filter === p.filter; t.classList.toggle('on', on); t.setAttribute('aria-checked', on); });
-      // hiện ngay bản xem trước của bộ lọc mới, bản nét thay vào khi xử lý xong
-      const prev = previewCache.get(previewKey(p));
-      const slide = car.querySelector(`.slide[data-id="${p.id}"]`);
-      if (prev && prev[p.filter] && slide) {
-        const img = slide.querySelector('img');
-        img.src = objURL(prev[p.filter]); img.dataset.v = 'preview';
-        slide.classList.add('has-img');
+      const f = b.dataset.filter;
+      const targets = settings.applyAll ? pages.filter((q) => q.filter !== f) : (p.filter === f ? [] : [p]);
+      if (!targets.length) return;
+      $$('.ftile', el).forEach((t) => { const on = t.dataset.filter === f; t.classList.toggle('on', on); t.setAttribute('aria-checked', on); });
+      for (const q of targets) {
+        q.filter = f;
+        showPreview(q); // trang nào đã có ảnh xem trước thì đổi ngay
+        await savePageEdit(q);
       }
-      await savePageEdit(p);
+      if (targets.length > 1) toast(`Đã đổi bộ lọc cho ${targets.length} trang`);
       return;
     }
     switch (b.dataset.act) {
@@ -1026,12 +1117,8 @@ async function editScreen(el, params) {
       case 'next':
         if (fromExport) history.back(); else go('export', { docId: doc.id });
         break;
-      case 'applyAll': {
-        const f = p.filter;
-        for (const q of pages) if (q.filter !== f) { q.filter = f; await savePageEdit(q); }
-        toast(`Đã áp dụng cho ${pages.length} trang`);
-        break;
-      }
+      case 'prev': goTo(index - 1); break;
+      case 'nextPage': goTo(index + 1); break;
       case 'rotate':
         if (p.kind === 'id') {
           const side = await sheet({ title: 'Xoay mặt nào?', items: [{ label: 'Xoay mặt trước', value: 0 }, ...(p.parts[1] ? [{ label: 'Xoay mặt sau', value: 1 }] : [])] });
@@ -1051,7 +1138,13 @@ async function editScreen(el, params) {
       case 'delete': removeCurrent(); break;
     }
   });
-  return { cleanup() { window.removeEventListener('resize', onResize); clearTimeout(scrollT); } };
+
+  return {
+    cleanup() {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKey);
+    },
+  };
 }
 
 // =============== MÀN CẮT GÓC ===============
@@ -1460,7 +1553,11 @@ async function exportScreen(el, params) {
 const screens = { home: homeScreen, camera: cameraScreen, edit: editScreen, crop: cropScreen, export: exportScreen };
 
 async function boot() {
-  Object.assign(settings, (await db.getKV('settings')) || {});
+  const saved = (await db.getKV('settings')) || {};
+  // từ 1.3.0: tự chụp tắt mặc định (vẫn bật lại được trong Cài đặt)
+  if (!saved.v13) { saved.auto = CONFIG.autoCapture.enabledByDefault; saved.v13 = true; }
+  Object.assign(settings, saved);
+  settings.v13 = true;
   await recoverDrafts();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   history.replaceState({ name: 'home', params: {} }, '');

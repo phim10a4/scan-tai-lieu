@@ -2,7 +2,7 @@
 // Mọi thông số chỉnh được của app nằm ở đây.
 export const CONFIG = {
   appName: 'Quét PDF',
-  version: '1.2.0',
+  version: '1.3.0',
 
   camera: {
     idealWidth: 3840,          // xin độ phân giải cao nhất có thể
@@ -13,7 +13,7 @@ export const CONFIG = {
   },
 
   autoCapture: {
-    enabledByDefault: true,
+    enabledByDefault: false,
     holdMs: 1100,              // giữ yên bao lâu thì tự chụp
     stableTolerance: 0.025,    // sai lệch góc tối đa (tỉ lệ cạnh ảnh) vẫn coi là "yên"
     rearmMoveRatio: 0.12,      // phải dịch giấy bao nhiêu mới tự chụp trang tiếp theo
