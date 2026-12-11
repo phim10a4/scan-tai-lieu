@@ -1898,7 +1898,20 @@ async function boot() {
   history.replaceState({ name: 'home', params: {} }, '');
   show({ name: 'home', params: {} });
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+      // mỗi lần mở app và mỗi khi quay lại app: kiểm tra bản mới
+      reg.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+    }).catch(() => {});
+    // bản mới đã cài xong: tải lại ngay nếu đang ở trang chính, còn không thì hỏi
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloaded) return;
+      const reload = () => { if (!reloaded) { reloaded = true; location.reload(); } };
+      if (current && current.name === 'home' && !document.querySelector('.overlay')) reload();
+      else toast('Đã có bản mới của app', { action: 'Tải lại', onAction: reload });
+    });
   }
 }
 
