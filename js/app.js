@@ -752,6 +752,45 @@ async function cameraScreen(el, params, ctx) {
   }
 
   // ----- chụp -----
+  function videoFrame() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const sc = Math.min(1, CONFIG.processing.originalMaxSide / Math.max(vw, vh));
+    const c = document.createElement('canvas');
+    c.width = Math.round(vw * sc); c.height = Math.round(vh * sc);
+    c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+    return new Promise((r) => c.toBlob((blob) => r({ blob, w: c.width, h: c.height, photo: false }), 'image/jpeg', 0.92));
+  }
+
+  // Chụp bằng toàn bộ độ phân giải của cảm biến (như app camera), nét hơn nhiều so với khung hình video.
+  async function grabPhoto() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (CONFIG.camera.fullResPhoto && track && 'ImageCapture' in window) {
+      try {
+        const ic = new ImageCapture(track);
+        const raw = await Promise.race([
+          ic.takePhoto(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('takePhoto timeout')), CONFIG.camera.photoTimeoutMs)),
+        ]);
+        if (raw && raw.size) {
+          const s = await engine.scale(raw, CONFIG.processing.originalMaxSide, 0.92);
+          // ảnh ra sai chiều so với video (một số máy) thì dùng khung hình video cho chắc
+          if ((s.w > s.h) === (vw > vh) && Math.max(s.w, s.h) > Math.max(vw, vh)) return { ...s, photo: true };
+        }
+      } catch (e) { console.warn(e); }
+      if (torchOn && track) track.applyConstraints({ advanced: [{ torch: true }] }).catch(() => {});
+    }
+    return videoFrame();
+  }
+
+  // quy đổi khung xanh từ khung video sang ảnh chụp (video thường là phần giữa của ảnh)
+  function mapQuad(q, shot) {
+    const av = video.videoWidth / video.videoHeight, ap = shot.w / shot.h;
+    if (Math.abs(av / ap - 1) < 0.02) return q;
+    if (av > ap) { const f = ap / av, o = (1 - f) / 2; return q.map(([x, y]) => [x, o + y * f]); }
+    const f = av / ap, o = (1 - f) / 2;
+    return q.map(([x, y]) => [o + x * f, y]);
+  }
+
   async function capture(sig) {
     if (capturing || !video.videoWidth) return;
     capturing = true;
@@ -759,14 +798,17 @@ async function cameraScreen(el, params, ctx) {
     flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
     vibrate(25);
     try {
-      const vw = video.videoWidth, vh = video.videoHeight;
-      const sc = Math.min(1, CONFIG.processing.originalMaxSide / Math.max(vw, vh));
-      const c = document.createElement('canvas');
-      c.width = Math.round(vw * sc); c.height = Math.round(vh * sc);
-      c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
-      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
       const recent = target && performance.now() - lastSeen < 400;
-      const quad = recent ? target.map((p) => [...p]) : ((await engine.detectBlob(blob)) || engine.FULL);
+      const live = recent ? target.map((p) => [...p]) : null;
+      const shot = await grabPhoto();
+      let quad;
+      if (shot.photo) {
+        // ảnh chụp thật có thể khác khung với video: dò lại trên ảnh, không được thì quy đổi khung xanh
+        quad = (await engine.detectBlob(shot.blob)) || (live && mapQuad(live, shot)) || engine.FULL;
+      } else {
+        quad = live || (await engine.detectBlob(shot.blob)) || engine.FULL;
+      }
+      const blob = shot.blob;
       armed = false; captureSig = sig || signature(); lastCaptureAt = performance.now();
       anchor = null; progress = 0; hintBar.style.transform = 'scaleX(0)';
       const res = await addPart({ blob, quad, rotation: 0 });

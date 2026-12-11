@@ -50,7 +50,7 @@ export const engine = {
       parts: page.parts.map((p, i) => ({ blob: p.blob, quad: p.quad, rotation: p.rotation || 0, full: isFull(p.quad), key: partKey(page, i) })),
       filter: page.filter, kind: page.kind,
       outMaxSide: P.outputMaxSide, jpeg: P.jpegQuality, thumbMax: P.thumbMaxSide,
-      idCard: CONFIG.idCard, trim: P.edgeTrim,
+      idCard: CONFIG.idCard, trim: P.edgeTrim, binding: P.removeBinding, borderBand: P.borderClean,
     });
   },
   previews(page, partIndex = 0) {
@@ -58,7 +58,7 @@ export const engine = {
     return call('previews', {
       part: { blob: part.blob, quad: part.quad, rotation: part.rotation || 0, full: isFull(part.quad) },
       kind: page.kind, filters: CONFIG.filters.map((f) => f.id),
-      maxSide: P.previewMaxSide, idCard: CONFIG.idCard, trim: P.edgeTrim,
+      maxSide: P.previewMaxSide, idCard: CONFIG.idCard, trim: P.edgeTrim, binding: P.removeBinding, borderBand: P.borderClean,
     });
   },
   scale(blob, maxSide, quality) { return call('scale', { blob, maxSide, quality }); },

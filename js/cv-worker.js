@@ -203,7 +203,39 @@ function boostInk(rgb, k) {
   sat.delete(); ch.delete(); hsv.delete();
 }
 
-function applyFilter(rgba, filter) {
+// Xóa các mảng tối dính vào mép ảnh (góc giấy quăn, bóng, mép bàn còn sót):
+// chỉ xét trong một dải hẹp sát mép, mảng nào chạm mép thì tô trắng.
+function cleanBorder(img, band) {
+  if (!band) return;
+  const W = img.cols, H = img.rows, ch = img.channels();
+  const bw = Math.max(2, Math.round(W * band)), bh = Math.max(2, Math.round(H * band));
+  let gray = img;
+  if (ch !== 1) { gray = new cv.Mat(); cv.cvtColor(img, gray, ch === 4 ? cv.COLOR_RGBA2GRAY : cv.COLOR_RGB2GRAY); }
+  const mask = new cv.Mat();
+  cv.threshold(gray, mask, 175, 255, cv.THRESH_BINARY_INV);
+  if (gray !== img) gray.delete();
+  // chỉ giữ dải mép
+  const inner = mask.roi(new cv.Rect(bw, bh, W - 2 * bw, H - 2 * bh));
+  inner.setTo(new cv.Scalar(0));
+  inner.delete();
+  const labels = new cv.Mat();
+  const n = cv.connectedComponents(mask, labels, 8, cv.CV_32S);
+  mask.delete();
+  if (n > 1) {
+    const L = labels.data32S;
+    const hit = new Uint8Array(n);
+    for (let x = 0; x < W; x++) { hit[L[x]] = 1; hit[L[(H - 1) * W + x]] = 1; }
+    for (let y = 0; y < H; y++) { hit[L[y * W]] = 1; hit[L[y * W + W - 1]] = 1; }
+    hit[0] = 0;
+    const d = img.data;
+    for (let i = 0; i < L.length; i++) {
+      if (hit[L[i]]) { const o = i * ch; for (let c = 0; c < ch; c++) d[o + c] = (ch === 4 && c === 3) ? 255 : 255; }
+    }
+  }
+  labels.delete();
+}
+
+function applyFilter(rgba, filter, band) {
   const rgb = new cv.Mat();
   cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
   if (filter === 'original') return rgb;
@@ -214,6 +246,7 @@ function applyFilter(rgba, filter) {
     levels(flat, 55, 232);
     sharpen(flat, 0.7);
     boostInk(flat, 1.35);
+    cleanBorder(flat, band);
     return flat;
   }
   const gray = new cv.Mat();
@@ -221,12 +254,13 @@ function applyFilter(rgba, filter) {
   rgb.delete();
   const flat = flattenLight(gray);
   gray.delete();
-  if (filter === 'gray') { levels(flat, 50, 235); sharpen(flat, 0.6); return flat; }
+  if (filter === 'gray') { levels(flat, 50, 235); sharpen(flat, 0.6); cleanBorder(flat, band); return flat; }
   // đen trắng
   const bw = new cv.Mat();
   // nền đã được làm phẳng nên dùng 1 ngưỡng chung: nét to (thân nến, chữ đậm) không bị rỗng ruột
   cv.threshold(flat, bw, 185, 255, cv.THRESH_BINARY);
   flat.delete();
+  cleanBorder(bw, band);
   return bw;
 }
 
@@ -254,6 +288,66 @@ function composeIdPage(cards, idCfg) {
   return page;
 }
 
+// ---------- bỏ gáy lò xo / dải tối dính ở mép trang ----------
+// Quét dọc từng mép: các cột (hàng) sát mép có nhiều điểm tối liền nhau từ mép vào
+// (vòng lò xo, lỗ bấm, mép bàn) thì cắt bỏ. Chữ trong lề luôn cách mép một khoảng trắng nên không bị cắt.
+function bindingCuts(rgba, cfg) {
+  const S = 600 / Math.max(rgba.cols, rgba.rows);
+  const w = Math.max(1, Math.round(rgba.cols * S)), h = Math.max(1, Math.round(rgba.rows * S));
+  const small = new cv.Mat(), gray = new cv.Mat();
+  cv.resize(rgba, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+  cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+  small.delete();
+  // nền giấy ước lượng từ phần giữa trang (tránh bị mép tối kéo xuống)
+  const inner = gray.roi(new cv.Rect(Math.round(w * 0.25), Math.round(h * 0.25), Math.round(w * 0.5), Math.round(h * 0.5)));
+  const hist = Array.from(inner.data).sort((a, b) => a - b);
+  inner.delete();
+  const paper = hist[Math.floor(hist.length * 0.8)] || 255;
+  const thr = paper * cfg.darkRatio;
+  const d = gray.data;
+  const dark = (x, y) => d[y * w + x] < thr;
+
+  // tỉ lệ điểm tối của 1 đường song song với mép, ở khoảng cách k tính từ mép
+  function frac(side, k) {
+    let n = 0, c = 0;
+    if (side === 'left' || side === 'right') {
+      const x = side === 'left' ? k : w - 1 - k;
+      for (let y = 0; y < h; y++) { n++; if (dark(x, y)) c++; }
+    } else {
+      const y = side === 'top' ? k : h - 1 - k;
+      for (let x = 0; x < w; x++) { n++; if (dark(x, y)) c++; }
+    }
+    return c / n;
+  }
+  const cuts = {};
+  for (const side of ['left', 'right', 'top', 'bottom']) {
+    const len = side === 'left' || side === 'right' ? w : h;
+    const depth = Math.round(len * cfg.maxDepth);
+    const gapMax = Math.max(2, Math.round(len * cfg.maxGap));
+    let last = -1, gap = 0;
+    for (let k = 0; k < depth; k++) {
+      if (frac(side, k) > cfg.minDark) { last = k; gap = 0; } else if (++gap > gapMax) break;
+      if (last < 0 && k > gapMax) break; // dải tối phải bắt đầu sát mép
+    }
+    cuts[side] = last >= 0 ? Math.min(cfg.maxDepth, (last + 1) / len + cfg.extra) : 0;
+  }
+  gray.delete();
+  return cuts;
+}
+
+function trimBinding(m, cfg) {
+  if (!cfg) return m;
+  const c = bindingCuts(m, cfg);
+  if (!c.left && !c.right && !c.top && !c.bottom) return m;
+  const x = Math.round(m.cols * c.left), y = Math.round(m.rows * c.top);
+  const w = Math.round(m.cols * (1 - c.left - c.right)), h = Math.round(m.rows * (1 - c.top - c.bottom));
+  if (w < m.cols * 0.6 || h < m.rows * 0.6) return m;
+  const roi = m.roi(new cv.Rect(x, y, w, h));
+  const out = roi.clone();
+  roi.delete(); m.delete();
+  return out;
+}
+
 // ---------- bộ nhớ đệm ảnh đã nắn thẳng ----------
 // Đổi bộ lọc không cần đọc lại ảnh gốc và nắn lại: lấy ngay bản đã nắn.
 const warpCache = new Map();
@@ -274,7 +368,7 @@ function cachePut(key, mat) {
   }
 }
 
-async function warpedPart(p, kind, maxSide, idCard, trim) {
+async function warpedPart(p, kind, maxSide, idCard, trim, binding) {
   const key = p.key ? `${p.key}|${maxSide}` : null;
   const hit = cacheGet(key);
   if (hit) return hit;
@@ -282,6 +376,7 @@ async function warpedPart(p, kind, maxSide, idCard, trim) {
   const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
   let m = warp(src, p.quad, maxSide, aspect, p.full ? 0 : trim);
   src.delete();
+  if (kind !== 'id' && !p.full) m = trimBinding(m, binding);
   let rot = p.rotation || 0;
   if (kind === 'id' && m.rows > m.cols) rot += 90; // thẻ chụp dọc thì xoay ngang
   m = rotate(m, rot);
@@ -290,12 +385,12 @@ async function warpedPart(p, kind, maxSide, idCard, trim) {
 }
 
 // ---------- xử lý 1 trang ----------
-async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, idCard, trim }) {
+async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, idCard, trim, binding, borderBand }) {
   const outs = [];
   try {
     for (const p of parts) {
-      const m = await warpedPart(p, kind, outMaxSide, idCard, trim);
-      const f = applyFilter(m, filter);
+      const m = await warpedPart(p, kind, outMaxSide, idCard, trim, binding);
+      const f = applyFilter(m, filter, kind === 'id' || p.full ? 0 : borderBand);
       m.delete();
       outs.push(f);
     }
@@ -315,18 +410,19 @@ async function processPage({ parts, filter, kind, outMaxSide, jpeg, thumbMax, id
   }
 }
 
-async function previews({ part, kind, filters, maxSide, idCard, trim }) {
+async function previews({ part, kind, filters, maxSide, idCard, trim, binding, borderBand }) {
   // ảnh xem trước của 4 bộ lọc, dùng cho thanh bộ lọc và để đổi bộ lọc tức thì
   const src = await blobToMat(part.blob, maxSide * 2.5);
   const aspect = kind === 'id' ? idCard.widthMm / idCard.heightMm : 0;
   let m = warp(src, part.quad, maxSide, aspect, part.full ? 0 : trim);
   src.delete();
+  if (kind !== 'id' && !part.full) m = trimBinding(m, binding);
   let rot = part.rotation || 0;
   if (kind === 'id' && m.rows > m.cols) rot += 90;
   m = rotate(m, rot);
   const out = {};
   for (const f of filters) {
-    const r = applyFilter(m, f);
+    const r = applyFilter(m, f, kind === 'id' || part.full ? 0 : borderBand);
     out[f] = await matToBlob(r, 0.82);
     r.delete();
   }

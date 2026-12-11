@@ -2,7 +2,7 @@
 // Mọi thông số chỉnh được của app nằm ở đây.
 export const CONFIG = {
   appName: 'Quét PDF',
-  version: '1.3.1',
+  version: '1.4.0',
 
   camera: {
     idealWidth: 3840,          // xin độ phân giải cao nhất có thể
@@ -10,6 +10,8 @@ export const CONFIG = {
     detectWidth: 480,          // ảnh thu nhỏ dùng để dò mép giấy trực tiếp
     detectIntervalMs: 120,     // chu kỳ dò mép
     smoothing: 0.45,           // làm mượt khung xanh (0 = đứng yên, 1 = không mượt)
+    fullResPhoto: true,        // chụp ảnh độ phân giải đầy đủ (ImageCapture) thay vì lấy khung hình video
+    photoTimeoutMs: 4000,      // quá thời gian này thì lấy khung hình video
   },
 
   autoCapture: {
@@ -24,12 +26,21 @@ export const CONFIG = {
   },
 
   processing: {
-    originalMaxSide: 3000,     // ảnh gốc lưu lại để chỉnh sau
-    outputMaxSide: 2400,       // ảnh sau khi nắn thẳng
+    originalMaxSide: 4000,     // ảnh gốc lưu lại để chỉnh sau
+    outputMaxSide: 3000,       // ảnh sau khi nắn thẳng (~ A4 ở 250 dpi)
     thumbMaxSide: 360,
     previewMaxSide: 560,       // ảnh xem trước của bộ lọc (cũng hiện tạm khi vừa đổi bộ lọc)
     jpegQuality: 0.9,
-    edgeTrim: 0.008,           // cắt bớt viền mỏng quanh trang (tỉ lệ), tránh dính mép bàn
+    edgeTrim: 0.008,
+    borderClean: 0.025,          // tô trắng mảng tối dính mép trong dải 2.5% (0 để tắt)
+    // bỏ gáy lò xo, lỗ bấm, dải tối dính ở mép trang (đặt null để tắt)
+    removeBinding: {
+      maxDepth: 0.12,   // cắt sâu tối đa 12% mỗi cạnh
+      minDark: 0.16,    // 1 đường sát mép có >16% điểm tối thì coi là gáy/mép tối
+      maxGap: 0.012,    // cho phép hở tối đa 1.2% giữa vòng lò xo và lỗ bấm
+      darkRatio: 0.72,  // điểm tối: tối hơn 72% màu giấy
+      extra: 0.006,     // cắt thêm một chút sau dải tối
+    },           // cắt bớt viền mỏng quanh trang (tỉ lệ), tránh dính mép bàn
     defaultFilter: 'doc',
   },
 
