@@ -2,7 +2,7 @@
 // Mọi thông số chỉnh được của app nằm ở đây.
 export const CONFIG = {
   appName: 'Quét PDF',
-  version: '1.7.3',
+  version: '1.7.4',
 
   camera: {
     idealWidth: 3840,          // xin độ phân giải cao nhất có thể
