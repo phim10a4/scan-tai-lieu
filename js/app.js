@@ -820,6 +820,7 @@ async function cameraScreen(el, params, ctx) {
 
   let stream = null, track = null, running = true, timer = 0, raf = 0;
   let target = null, shown = null, alpha = 0, lastSeen = 0;
+  const hist = []; // các lần dò gần nhất, để chỉ tin khung khi vài lần liền khớp nhau
   let anchor = null, stableSince = 0, progress = 0;
   let armed = true, captureSig = null, lostSince = 0, lastCaptureAt = 0, capturing = false;
   let detectBusy = false, torchOn = false;
@@ -900,6 +901,20 @@ async function cameraScreen(el, params, ctx) {
     return out;
   }
   const sigDiff = (a, b) => { let t = 0; for (let i = 0; i < a.length; i++) t += Math.abs(a[i] - b[i]); return t / a.length; };
+  // tứ giác lồi, không góc nào quá nhọn/quá tù (loại hình tam giác, hình bị bóp méo)
+  const goodShape = (q, minDeg) => {
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = q[(i + 3) % 4], b = q[i], c = q[(i + 1) % 4];
+      const ux = a[0] - b[0], uy = a[1] - b[1], vx = c[0] - b[0], vy = c[1] - b[1];
+      const cr = ux * vy - uy * vx, sg = Math.sign(cr);
+      if (!sg || (sign && sg !== sign)) return false;
+      sign = sg;
+      const ang = Math.acos(Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (Math.hypot(ux, uy) * Math.hypot(vx, vy) || 1)))) * 180 / Math.PI;
+      if (ang < minDeg || ang > 180 - minDeg) return false;
+    }
+    return true;
+  };
   const maxDelta = (a, b) => Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0], p[1] - b[i][1])));
 
   async function tick() {
@@ -924,9 +939,19 @@ async function cameraScreen(el, params, ctx) {
   function onDetect(q, sig) {
     const now = performance.now();
     const A = CONFIG.autoCapture;
-    if (q) { target = q; lastSeen = now; lostSince = 0; } else {
-      if (!lostSince) lostSince = now;
-      if (now - lastSeen > 350) target = null;
+    const ST = CONFIG.camera.stabilize;
+    q = q && goodShape(q, ST.minAngle) ? q : null;
+    hist.push(q);
+    if (hist.length > ST.window) hist.shift();
+    let ok = null;
+    if (q) {
+      // chỉ nhận khung khi ít nhất needAgree lần dò gần đây cho cùng một khung: hết nhảy loạn
+      const agree = hist.filter((h) => h && maxDelta(h, q) < ST.agreeTol);
+      if (agree.length >= ST.needAgree) ok = q.map((_, i) => [0, 1].map((k) => agree.reduce((t, h) => t + h[i][k], 0) / agree.length));
+    }
+    if (ok) { target = ok; lastSeen = now; lostSince = 0; } else {
+      if (!q && !lostSince) lostSince = now;
+      if (now - lastSeen > ST.holdMs) target = null; // giữ khung cũ một chút, không chớp tắt
     }
     if (!armed) {
       const changed = captureSig && sigDiff(sig, captureSig) > 16;
@@ -960,6 +985,8 @@ async function cameraScreen(el, params, ctx) {
     if (!vw) return;
     const k = CONFIG.camera.smoothing;
     if (target) {
+      // khung mới khác hẳn khung đang vẽ: nhảy thẳng sang, không "biến hình" qua các hình méo/tam giác
+      if (shown && maxDelta(shown, target) > CONFIG.camera.stabilize.jumpTol) shown = null;
       shown = shown ? shown.map((p, i) => [p[0] + (target[i][0] - p[0]) * k, p[1] + (target[i][1] - p[1]) * k]) : target.map((p) => [...p]);
       alpha = Math.min(1, alpha + 0.15);
     } else {

@@ -142,7 +142,7 @@ function snapRatio(w, h) {
 // Ước lượng góc nghiêng của chữ/dòng kẻ: xoay thử, chọn góc làm các hàng (hoặc cột) chữ thẳng hàng nhất.
 function skewAngle(m) {
   const cfg = SHAPE;
-  const s = Math.min(1, 700 / Math.max(m.cols, m.rows));
+  const s = Math.min(1, 520 / Math.max(m.cols, m.rows));
   const g = new cv.Mat(), b = new cv.Mat(), r = new cv.Mat();
   try {
     const sm = new cv.Mat();
@@ -164,11 +164,17 @@ function skewAngle(m) {
     const base = sharp(0);
     if (!base) return 0;
     let best = 0, bv = base;
-    for (let a = -cfg.deskewMaxDeg; a <= cfg.deskewMaxDeg + 1e-9; a += 0.5) {
+    for (let a = -cfg.deskewMaxDeg; a <= cfg.deskewMaxDeg + 1e-9; a += 1) {
       if (Math.abs(a) < 1e-9) continue;
       const v = sharp(a); if (v > bv) { bv = v; best = a; }
     }
-    for (const a of [best - 0.25, best + 0.25]) {
+    const c1 = best;
+    for (const a of [c1 - 0.5, c1 + 0.5]) {
+      if (Math.abs(a) > cfg.deskewMaxDeg) continue;
+      const v = sharp(a); if (v > bv) { bv = v; best = a; }
+    }
+    const c2 = best;
+    for (const a of [c2 - 0.25, c2 + 0.25]) {
       if (Math.abs(a) > cfg.deskewMaxDeg) continue;
       const v = sharp(a); if (v > bv) { bv = v; best = a; }
     }
@@ -214,7 +220,7 @@ function warp(rgba, quadN, maxSide, forceAspect, trim = 0, snap = true) {
   const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [-tx, -ty, w + tx, -ty, w + tx, h + ty, -tx, h + ty]);
   const M = cv.getPerspectiveTransform(src, dst);
   const out = new cv.Mat();
-  cv.warpPerspective(rgba, out, M, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+  cv.warpPerspective(rgba, out, M, new cv.Size(w, h), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
   del(src, dst, M);
   return out;
 }
@@ -233,11 +239,16 @@ function rotate(mat, deg) {
 // Ước lượng nền giấy (đã xóa chữ) rồi chia ra để nền trắng đều, hết bóng đổ.
 function flattenLight(src, white = 255) {
   const small = new cv.Mat(), bg = new cv.Mat(), bgFull = new cv.Mat();
-  const scale = 0.5;
-  cv.resize(src, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
-  const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7));
+  // nền sáng (bóng, ánh đèn) thay đổi chậm nên tính trên ảnh nhỏ cho nhanh;
+  // nhân kích thước bộ lọc theo tỉ lệ để kết quả như khi tính ở nửa kích thước gốc
+  const scale = Math.min(0.5, 520 / Math.max(src.cols, src.rows));
+  const f = scale / 0.5;
+  const odd = (v) => Math.max(3, Math.round(v) | 1);
+  cv.resize(src, small, new cv.Size(Math.round(src.cols * scale), Math.round(src.rows * scale)), 0, 0, cv.INTER_AREA);
+  const kk = odd(7 * f);
+  const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(kk, kk));
   cv.dilate(small, bg, k);
-  cv.medianBlur(bg, bg, 21);
+  cv.medianBlur(bg, bg, odd(21 * f));
   cv.resize(bg, bgFull, new cv.Size(src.cols, src.rows), 0, 0, cv.INTER_LINEAR);
   const out = new cv.Mat();
   cv.divide(src, bgFull, out, white);
@@ -269,23 +280,24 @@ function neutralPaper(rgb, vMin) {
 // làm nét nhẹ (unsharp mask)
 function sharpen(mat, amount) {
   const blur = new cv.Mat();
-  cv.GaussianBlur(mat, blur, new cv.Size(0, 0), 1.3);
+  cv.GaussianBlur(mat, blur, new cv.Size(5, 5), 1.1);
   cv.addWeighted(mat, 1 + amount, blur, -amount, 0, mat);
   blur.delete();
 }
 
 // tăng độ đậm màu mực (xanh, đỏ…) mà nền trắng vẫn trắng
 function boostInk(rgb, k) {
-  const hsv = new cv.Mat();
-  cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
-  const ch = new cv.MatVector();
-  cv.split(hsv, ch);
-  const sat = ch.get(1);
-  sat.convertTo(sat, -1, k, 0);
-  ch.set(1, sat);
-  cv.merge(ch, hsv);
-  cv.cvtColor(hsv, rgb, cv.COLOR_HSV2RGB);
-  sat.delete(); ch.delete(); hsv.delete();
+  // kéo màu ra xa màu xám cùng độ sáng nhất (giống tăng bão hòa HSV, nhanh hơn nhiều)
+  const d = rgb.data;
+  for (let i = 0; i < d.length; i += 3) {
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    if (mx - mn < 3) continue; // xám/trắng: giữ nguyên
+    // giữ kênh sáng nhất (V), kéo các kênh còn lại ra xa nó: S tăng k lần
+    const t = Math.min(k, mx / (mx - mn)); // không cho vượt quá màu thuần
+    d[i] = mx - (mx - r) * t; d[i + 1] = mx - (mx - g) * t; d[i + 2] = mx - (mx - b) * t;
+  }
 }
 
 // Xóa các mảng tối dính vào mép ảnh (góc giấy quăn, bóng, mép bàn còn sót):

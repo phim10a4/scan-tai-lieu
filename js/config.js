@@ -2,7 +2,7 @@
 // Mọi thông số chỉnh được của app nằm ở đây.
 export const CONFIG = {
   appName: 'Quét PDF',
-  version: '1.7.1',
+  version: '1.7.2',
 
   camera: {
     idealWidth: 3840,          // xin độ phân giải cao nhất có thể
@@ -12,7 +12,15 @@ export const CONFIG = {
     smoothing: 0.45,           // làm mượt khung xanh (0 = đứng yên, 1 = không mượt)
     fullResPhoto: true,        // chụp ảnh độ phân giải đầy đủ (ImageCapture) thay vì lấy khung hình video
     photoTimeoutMs: 4000,      // quá thời gian này thì lấy khung hình video
-    captureAnimMs: 900,        // hiệu ứng ảnh vừa chụp dựng thẳng rồi bay vào xấp trang
+    captureAnimMs: 900,
+    stabilize: {
+      window: 4,               // xét 4 lần dò gần nhất
+      needAgree: 2,            // cần ít nhất 2 lần cho cùng một khung mới hiện khung
+      agreeTol: 0.035,         // hai khung lệch nhau dưới 3,5% cạnh ảnh thì coi là một
+      jumpTol: 0.08,           // khung mới lệch quá 8%: nhảy thẳng sang, không trượt dần
+      holdMs: 450,             // mất dấu thì giữ khung cũ chừng này rồi mới ẩn
+      minAngle: 40,            // góc trong của khung phải 40°–140° (loại tam giác, hình méo)
+    },        // hiệu ứng ảnh vừa chụp dựng thẳng rồi bay vào xấp trang
   },
 
   autoCapture: {

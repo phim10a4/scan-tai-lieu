@@ -1,6 +1,6 @@
 // Lưu app vào máy để mở nhanh và dùng được khi không có mạng.
 // Đổi VERSION mỗi lần cập nhật để máy người dùng tải bản mới.
-const VERSION = 'quet-pdf-1.7.1';
+const VERSION = 'quet-pdf-1.7.2';
 const ASSETS = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/config.js', 'js/db.js', 'js/engine.js', 'js/icons.js', 'js/pdf.js', 'js/ui.js', 'js/cv-worker.js', 'js/detect.js',
