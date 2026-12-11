@@ -161,7 +161,7 @@ function rotate(mat, deg) {
 
 // ---------- bộ lọc ----------
 // Ước lượng nền giấy (đã xóa chữ) rồi chia ra để nền trắng đều, hết bóng đổ.
-function flattenLight(src) {
+function flattenLight(src, white = 255) {
   const small = new cv.Mat(), bg = new cv.Mat(), bgFull = new cv.Mat();
   const scale = 0.5;
   cv.resize(src, small, new cv.Size(0, 0), scale, scale, cv.INTER_AREA);
@@ -170,7 +170,7 @@ function flattenLight(src) {
   cv.medianBlur(bg, bg, 21);
   cv.resize(bg, bgFull, new cv.Size(src.cols, src.rows), 0, 0, cv.INTER_LINEAR);
   const out = new cv.Mat();
-  cv.divide(src, bgFull, out, 255);
+  cv.divide(src, bgFull, out, white);
   del(small, bg, bgFull, k);
   return out;
 }
@@ -179,6 +179,21 @@ function levels(mat, black, white) {
   // kéo dãn độ tương phản: [black..white] -> [0..255]
   const a = 255 / Math.max(1, white - black);
   mat.convertTo(mat, -1, a, -black * a);
+}
+
+// Vùng sáng (giấy) thì bỏ ám màu: hết viền vàng quanh nét mực do ảnh JPEG nhòe màu.
+function neutralPaper(rgb, vMin) {
+  const d = rgb.data;
+  for (let i = 0; i < d.length; i += 3) {
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    const mx = Math.max(r, g, b);
+    if (mx < vMin) continue;
+    const mn = Math.min(r, g, b);
+    if (mx - mn > 70) continue; // màu đậm thật (dấu đỏ, chữ màu) thì giữ
+    const t = Math.min(1, (mx - vMin) / (255 - vMin) * 1.5);
+    const y = (r * 0.3 + g * 0.59 + b * 0.11);
+    d[i] = r + (y - r) * t; d[i + 1] = g + (y - g) * t; d[i + 2] = b + (y - b) * t;
+  }
 }
 
 // làm nét nhẹ (unsharp mask)
@@ -240,12 +255,21 @@ function applyFilter(rgba, filter, band) {
   cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
   if (filter === 'original') return rgb;
 
-  if (filter === 'doc') {
-    const flat = flattenLight(rgb);
+  // màu: không bóng / tăng cường / thần kỳ
+  if (filter === 'noshadow' || filter === 'enhance' || filter === 'doc') {
+    const flat = flattenLight(rgb, filter === 'noshadow' ? 238 : 255);
     rgb.delete();
-    levels(flat, 55, 232);
-    sharpen(flat, 0.7);
-    boostInk(flat, 1.35);
+    if (filter === 'noshadow') return flat; // chỉ xóa bóng, giữ màu giấy tự nhiên
+    if (filter === 'enhance') {
+      levels(flat, 35, 242);
+      sharpen(flat, 0.4);
+      neutralPaper(flat, 200);
+      return flat;
+    }
+    // thần kỳ: nền trắng tinh, mực đậm và tươi như bản in
+    levels(flat, 70, 228);
+    sharpen(flat, 0.8);
+    boostInk(flat, 1.6);
     cleanBorder(flat, band);
     return flat;
   }
@@ -258,7 +282,8 @@ function applyFilter(rgba, filter, band) {
   // đen trắng
   const bw = new cv.Mat();
   // nền đã được làm phẳng nên dùng 1 ngưỡng chung: nét to (thân nến, chữ đậm) không bị rỗng ruột
-  cv.threshold(flat, bw, 185, 255, cv.THRESH_BINARY);
+  cv.GaussianBlur(flat, flat, new cv.Size(3, 3), 0);
+  cv.threshold(flat, bw, 200, 255, cv.THRESH_BINARY);
   flat.delete();
   cleanBorder(bw, band);
   return bw;
